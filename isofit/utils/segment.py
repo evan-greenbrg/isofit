@@ -88,7 +88,7 @@ def segment_chunk(
 
     mu = x[use, :].mean(axis=0)
     C = np.cov(x[use, :], rowvar=False)
-    [v, d] = scipy.linalg.eigh(C)
+    [v, d] = scipy.linalg.eigh(C, driver="evr")
 
     # Determine segmentation compactness scaling based on eigenvalues
     # Override with a floor value to prevent zeros
@@ -197,7 +197,6 @@ def segment(
     # Start up a ray instance for parallel work
     rayargs = {
         "ignore_reinit_error": True,
-        "local_mode": n_cores == 1,
         "address": ray_address,
         "include_dashboard": False,
         "_temp_dir": ray_temp_dir,

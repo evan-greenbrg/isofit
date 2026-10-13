@@ -4,6 +4,10 @@ name: Test '$PYTHONPATH' installation
 
 on:
   workflow_call:
+    inputs:
+      cache-key:
+        required: true
+        type: string
 
 # concurrency:
 #   group: ${{ github.workflow }}-${{ github.ref }}
@@ -11,7 +15,6 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -20,6 +23,8 @@ jobs:
         # GitHub worker contention.
         python-version: ["3.12"]
         pytest-flags: ["-m unmarked", "-m slow"]
+        os: [ubuntu-latest]
+    runs-on: ${{ matrix.os }}
 
     steps:
       # Pull the cache on every runner
@@ -27,14 +32,22 @@ jobs:
         id: cache-extras
         uses: actions/cache/restore@v4
         with:
-          path: ~/.isofit
-          key: cache-extras
+          path: .isofit
+          key: ${{ inputs.cache-key }}
           fail-on-cache-miss: true
+          enableCrossOsArchive: true
 
-      - uses: actions/checkout@v3
+      - name: Move .isofit
+        shell: bash
+        run: mv .isofit ~/.isofit
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.ref }}
 
       - name: Print concurrency group
-        run: echo '${{ github.ref }}'
+        run: echo '${{ github.event.pull_request.head.ref }}'
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -64,6 +77,8 @@ jobs:
 
           # Install 'isofit' and dependencies. Be sure to uninstall this version
           # of 'isofit' to ensure we are testing against '$PYTHONPATH'.
+          # Force CPU version of torch to save space on runners
+          python3 -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python3 -m pip install ".[test]"
 
       - name: Isolate ISOFIT

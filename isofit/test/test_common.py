@@ -1,4 +1,5 @@
 from io import StringIO
+from pathlib import Path
 
 import numpy as np
 import scipy
@@ -47,8 +48,8 @@ def test_get_absorption():
 
 
 def test_expand_path():  # -- backslash vs forward slash discrepancy
-    assert expand_path("NASA", "JPL") == "NASA/JPL"
-    assert expand_path("NASA", "/JPL") == "/JPL"
+    assert Path(expand_path("NASA", "JPL")).as_posix() == "NASA/JPL"
+    assert Path(expand_path("NASA", "/JPL")).as_posix() == "/JPL"
 
 
 def test_spectral_response_function():
@@ -71,24 +72,22 @@ def test_load_spectrum():
 def test_svd_inv_sqrt():
     # PSD
     sample_array_3 = np.array([[27, 20], [20, 16]])
-    sample_matrix_3 = np.asmatrix(sample_array_3)
     result_matrix_3, result_matrix_sq_3 = svd_inv_sqrt(sample_array_3)
-    assert result_matrix_3.all() == scipy.linalg.inv(sample_matrix_3).all()
-    assert (result_matrix_sq_3 @ result_matrix_sq_3).all() == result_matrix_3.all()
+    assert np.allclose(result_matrix_3, np.linalg.inv(sample_array_3))
+    assert np.allclose(result_matrix_sq_3 @ result_matrix_sq_3, result_matrix_3)
 
     # PD
     sample_array_4 = np.array([[2, -1, 0], [-1, 2, -1], [0, -1, 2]])
-    sample_matrix_4 = np.asmatrix(sample_array_4)
     result_matrix_4, result_matrix_sq_4 = svd_inv_sqrt(sample_array_4)
-    assert (scipy.linalg.inv(sample_matrix_4)).all() == result_matrix_4.all()
-    assert (result_matrix_sq_4 @ result_matrix_sq_4).all() == result_matrix_4.all()
+    assert np.allclose(result_matrix_4, np.linalg.inv(sample_array_4))
+    assert np.allclose(result_matrix_sq_4 @ result_matrix_sq_4, result_matrix_4)
 
 
 def test_svd_inv():
     sample_array_3 = np.array([[27, 20], [20, 16]])
-    assert svd_inv(sample_array_3).all() == svd_inv_sqrt(sample_array_3)[0].all()
+    assert np.allclose(svd_inv(sample_array_3), svd_inv_sqrt(sample_array_3)[0])
     sample_array_4 = np.array([[2, -1, 0], [-1, 2, -1], [0, -1, 2]])
-    assert svd_inv(sample_array_4).all() == svd_inv_sqrt(sample_array_4)[0].all()
+    assert np.allclose(svd_inv(sample_array_4), svd_inv_sqrt(sample_array_4)[0])
 
 
 def test_recursive_replace():
@@ -144,7 +143,7 @@ def test_recursive_replace():
     assert modified_dict3 == dict3
 
 
-def test_interpolators():
+def interp_test(method_a, method_b):
     grid_input = [[1, 5, 10], [2, 4, 6, 7], [50, 60, 80], [0.1, 0.5]]
     data_input = np.random.random(
         (
@@ -156,8 +155,8 @@ def test_interpolators():
         )
     )
 
-    v_orig = VectorInterpolator(grid_input, data_input, version="rg")
-    v_new = VectorInterpolator(grid_input, data_input, version="mlg")
+    v_orig = VectorInterpolator(grid_input, data_input, version=method_a)
+    v_new = VectorInterpolator(grid_input, data_input, version=method_b)
 
     input_test = np.random.random((100, len(grid_input)))
     for _n in range(len(grid_input)):
@@ -176,3 +175,8 @@ def test_interpolators():
         res_orig.flatten(), res_new.flatten()
     )
     assert rvalue**2 > 1 - 1e-6
+
+
+def test_interpolators():
+    interp_test("rg", "mlg")
+    interp_test("rg", "mlg_numba")

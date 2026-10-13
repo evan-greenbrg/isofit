@@ -3,6 +3,8 @@ Downloads the extra ISOFIT plotting utilities from the repository https://github
 """
 
 import importlib.metadata
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +14,7 @@ from packaging.version import Version
 from isofit.data import env, shared
 from isofit.data.download import download_file, prepare_output, release_metadata, unzip
 
+ESSENTIAL = False
 CMD = "plots"
 
 
@@ -28,7 +31,17 @@ def install(path=None):
         path = env.plots
 
     print(f"Installing {path}")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-e", path])
+    try:
+        # Attempt with pip
+        command = [sys.executable, "-m", "pip", "install", "-e", path]
+
+        # uv venv
+        if os.environ.get("VIRTUAL_ENV") and (uv := shutil.which("uv")):
+            command = [uv, "pip", "install", "-e", path]
+
+        subprocess.check_call(command)
+    except:
+        print(f"Failed to install isoplots, you may need to do so manually: {path}")
 
 
 def download(path=None, tag="latest", overwrite=False):
@@ -192,7 +205,7 @@ def download_cli(**kwargs):
     \b
     Run `isofit download paths` to see default path locations.
     There are two ways to specify output directory:
-        - `isofit --plots /path/plots download plots`: Override the ini file. This will save the provided path for future reference.
+        - `isofit --path plots /path/plots download plots`: Override the ini file. This will save the provided path for future reference.
         - `isofit download plots --path /path/plots`: Temporarily set the output location. This will not be saved in the ini and may need to be manually set.
     It is recommended to use the first style so the download path is remembered in the future.
     """

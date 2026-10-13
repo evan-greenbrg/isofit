@@ -20,12 +20,24 @@
 from __future__ import annotations
 
 import logging
+from collections import namedtuple
 
 import numpy as np
 from scipy.interpolate import interp1d
 from scipy.io import loadmat
 
 from isofit.core.common import load_spectrum, load_wavelen
+
+DefaultState = namedtuple(
+    "DefaultState",
+    [
+        "bounds",
+        "scale",
+        "prior_mean",
+        "prior_sigma",
+        "init",
+    ],
+)
 
 
 class Surface:
@@ -39,10 +51,10 @@ class Surface:
         self.model_dict = loadmat(config.surface_file)
 
         self.statevec_names = []
+        self.bounds, self.scale, self.init = [], [], []
+        self.prior_mean, self.prior_sigma = [], []
+
         self.idx_surface = np.arange(len(self.statevec_names))
-        self.bounds = np.array([])
-        self.scale = np.array([])
-        self.init = np.array([])
         self.bvec = []
         self.bval = np.array([])
         self.idx_lamb = np.empty(shape=0)
@@ -69,12 +81,18 @@ class Surface:
         if self.wl is not None:
             self.n_wl = len(self.wl)
 
+        self.use_background_rfl = config.use_background_rfl
+
     def resample_reflectance(self):
         """Make sure model wavelengths align with the wavelength file."""
 
         if hasattr(self, "rwl"):
             p = interp1d(self.rwl, self.rfl, fill_value="extrapolate")
             self.rfl = p(self.wl)
+
+    def update_heuristic_prior_means(self, x_surface, geom):
+        """Don't update any of the reflectance priors. Return xa"""
+        return self.xa(x_surface, geom)
 
     def xa(self, x_surface, geom):
         """Mean of prior state vector distribution calculated at state x."""
@@ -85,6 +103,10 @@ class Surface:
         """Covariance of prior state vector distribution calculated at state x."""
 
         return np.zeros((0, 0), dtype=float)
+
+    def Sb(self):
+        """Uncertainty due to unmodeled variables."""
+        return np.diagflat(np.power(self.bval, 2))
 
     def fit_params(self, rfl_meas, geom, *args):
         """Given a directional reflectance estimate and one or more emissive

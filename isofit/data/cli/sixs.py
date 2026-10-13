@@ -1,16 +1,71 @@
 """
-Downloads 6S from https://github.com/ashiklom/isofit/releases/download/6sv-mirror/6sv-2.1.tar
+Downloads 6S from https://github.com/isofit/6S
 """
 
+import logging
 import os
+import platform
+import shutil
 import subprocess
 from pathlib import Path
 
-from isofit.data import env, shared
-from isofit.data.download import download_file, prepare_output, untar
+import click
 
+from isofit.data import env, shared
+from isofit.data.download import isUpToDateGithub, prepare_output, pullFromRepo
+
+ESSENTIAL = True
 CMD = "sixs"
-URL = "https://github.com/ashiklom/isofit/releases/download/6sv-mirror/6sv-2.1.tar"
+
+Logger = logging.getLogger(__name__)
+
+
+def get_exe(path: str = None, version: bool = False) -> str:
+    """
+    Retrieves the 6S executable from a given path
+
+    Parameters
+    ----------
+    path : str, default=None
+        6S directory path. If None, defaults to the ini sixs path
+    version : bool, default=False
+        Returns the 6S version instead
+
+    Returns
+    -------
+    pathlib.Path | str
+        Either the 6S executable as a pathlib object or the string 6S version
+    """
+    if path is None:
+        path = env.sixs
+
+    path = Path(path)
+
+    exes = path.glob("sixsV*")
+    exes = [exe for exe in exes if "lutaero" not in exe.name]
+    names = [exe.name for exe in exes]
+
+    if not exes:
+        raise FileNotFoundError(f"Could not find a 6S executable under path: {path}")
+
+    if len(exes) > 1:
+        Logger.warning(
+            f"More than one 6S executable was found. Defaulting to the first one: {names}"
+        )
+
+    if version:
+        # Try using the version.txt file, created by the isofit downloader
+        if (txt := path / "version.txt").exists():
+            with txt.open("r") as f:
+                vers = f.read()
+        # Fallback to using the executable name
+        else:
+            _, vers = names[0].split("V")
+            vers = f"v{vers}".lower()
+
+        return vers
+
+    return exes[0]
 
 
 def precheck():
@@ -22,47 +77,143 @@ def precheck():
     True or None
         True if `gfortran --version` returns a valid response, None otherwise
     """
-    proc = subprocess.run("gfortran --version", shell=True, stdout=subprocess.PIPE)
+    missing = []
 
-    if proc.returncode == 0:
+    # Check gfortran
+    proc = subprocess.run(
+        "gfortran --version",
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    if proc.returncode != 0:
+        missing.append("gfortran")
+
+    # Check make (allow mingw's mingw32-make on Windows)
+    proc = subprocess.run(
+        "make --version", shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    )
+    if proc.returncode != 0 and platform.system() == "Windows":
+        proc = subprocess.run(
+            "mingw32-make.exe --help",
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    if proc.returncode != 0:
+        missing.append("make")
+
+    # Check bash (git-bash on Windows provides bash)
+    proc = subprocess.run(
+        "bash --version", shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    )
+    if proc.returncode != 0:
+        missing.append("bash")
+
+    if not missing:
         return True
 
-    print(
-        f"Failed to validate an existing gfortran installation. Please ensure it is installed on your system."
-    )
+    print("Missing required tools for building 6S:")
+    for m in missing:
+        if m == "gfortran":
+            print(" - gfortran: required Fortran compiler")
+        elif m == "make":
+            print(" - make: required build tool (on Windows mingw32-make)")
+        elif m == "bash":
+            print(" - bash: required shell (on Windows use Git Bash)")
+
+    if platform.system() == "Windows":
+        print(
+            "On Windows you can install helpers via: isofit download windows [--mingw|--git]"
+        )
+    else:
+        print(
+            "Please install the missing tools via your package manager (eg. apt, brew, yum)"
+        )
+
+    return
 
 
-def build(directory):
+def patch_makefile(file):
     """
-    Builds a 6S directory
+    Patch the 6S Makefile to:
+    - Add -std=legacy to the EXTRAS (isofit)
+
+    Parameters
+    ----------
+    file : pathlib.Path
+        Makefile to patch inplace
+    """
+    lines = file.read_text().splitlines()
+
+    # Insert new lines
+    flags = [
+        "EXTRA   = -O -ffixed-line-length-132 -std=legacy",
+    ]
+    for i, flag in enumerate(flags, start=3):
+        if lines[i] != flag:
+            lines.insert(i, flag)
+
+    file.write_text("\n".join(lines))
+
+
+def make(directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE, debug=False):
+    """
+    Builds a 6S directory via make
 
     Parameters
     ----------
     directory : str
-        Directory with an unbuilt 6S
+        6S directory to build
+
+    Notes
+    -----
+    If on MacOS, executing the `make` command may fail if the user hasn't agreed to the
+    Xcode and Apple SDKs license yet. In these cases, it may be required to run the
+    following command in order to compile the program:
+    $ sudo xcodebuild -license
     """
     # Update the makefile with recommended flags
-    file = directory / "Makefile"
-    with open(file, "r") as f:
-        lines = f.readlines()
-        lines.insert(3, "EXTRA   = -O -ffixed-line-length-132 -std=legacy\n")
+    file = Path(directory) / "Makefile"
+    patch_makefile(file)
 
-    with open(file, "w") as f:
-        f.write("".join(lines))
+    make = "make"
+    if platform.system() == "Windows":
+        make = "mingw32-make.exe"
+        proc = subprocess.run(f"{make} --help", shell=True, stdout=subprocess.PIPE)
+        if proc.returncode != 0:
+            print(
+                "MinGW64 (mingw) not found. On Windows install helpers via: isofit download windows --mingw"
+            )
 
-    # Now make it
-    subprocess.run(
-        f"make -j {os.cpu_count()}",
+    kwargs = dict(
         shell=True,
-        stdout=subprocess.PIPE,
-        # stderr=subprocess.PIPE,
+        check=True,
+        stdout=stdout,
+        stderr=stderr,
         cwd=directory,
     )
 
+    try:
+        # Clean *.o files
+        call = subprocess.run(f"{make} clean", **kwargs)
 
-def download(path=None, overwrite=False, **_):
+        # Build sixs
+        call = subprocess.run(f"{make} -j {os.cpu_count()}", **kwargs)
+        if debug:
+            if call.stdout:
+                print(f"stdout " + "-" * 32 + f"\n{call.stdout.decode()}")
+            if call.stderr:
+                print(f"stderr " + "-" * 32 + f"\n{call.stderr.decode()}")
+    except subprocess.CalledProcessError as e:
+        print(f"Building 6S via make failed, exit code: {e.returncode}")
+        print(e.stderr)
+
+
+def download(path=None, tag="latest", overwrite=False, debug_make=False, **_):
     """
-    Downloads 6S from https://github.com/ashiklom/isofit/releases/download/6sv-mirror/6sv-2.1.tar.
+    Downloads 6S from https://github.com/isofit/6S.
 
     Parameters
     ----------
@@ -86,17 +237,19 @@ def download(path=None, overwrite=False, **_):
     if not output:
         return
 
-    file = download_file(URL, output.parent / "6S.tar")
+    avail = pullFromRepo("isofit", "6S", tag, output, overwrite=overwrite)
 
-    untar(file, output)
+    # Move files from subdir to base dir for backwards compatibility
+    for path in (avail / "Sixs").iterdir():
+        shutil.move(path, avail / path.name)
 
     print("Building via make")
-    build(output)
+    make(avail, debug=debug_make)
 
-    print(f"Done, now available at: {output}")
+    print(f"Done, now available at: {avail}")
 
 
-def validate(path=None, debug=print, error=print, **_):
+def validate(path=None, checkForUpdate=True, debug=print, error=print, **_):
     """
     Validates a 6S installation
 
@@ -104,6 +257,8 @@ def validate(path=None, debug=print, error=print, **_):
     ----------
     path : str, default=None
         Path to verify. If None, defaults to the ini path
+    checkForUpdate : bool, default=True
+        Checks for updates if the path is valid
     debug : function, default=print
         Print function to use for debug messages, eg. logging.debug
     error : function, default=print
@@ -122,15 +277,22 @@ def validate(path=None, debug=print, error=print, **_):
 
     debug(f"Verifying path for 6S: {path}")
 
-    if not (path := Path(path)).exists():
+    path = Path(path)
+
+    if not path.exists():
         error("[x] 6S path does not exist")
         return False
 
-    if not (path / f"sixsV2.1").exists():
+    try:
+        exe = get_exe(path)
+    except FileNotFoundError:
         error(
-            "[x] 6S is missing the built 'sixsV2.1', this is likely caused by make failing"
+            "[x] 6S is missing the built 'sixsV2.*', this is likely caused by make failing"
         )
         return False
+
+    if checkForUpdate:
+        return isUpToDateGithub(owner="isofit", repo="6S", name="sixs", path=path)
 
     debug("[OK] Path is valid")
     return True
@@ -163,18 +325,30 @@ def update(check=False, **kwargs):
 @shared.tag
 @shared.overwrite
 @shared.check
-def download_cli(**kwargs):
+@click.option("--make", is_flag=True, help="Builds a 6S directory via make")
+@click.option(
+    "--debug-make", is_flag=True, help="Enable debug logging for the make command"
+)
+def download_cli(debug_make, **kwargs):
     """\
-    Downloads 6S from https://github.com/ashiklom/isofit/releases/download/6sv-mirror/6sv-2.1.tar. Only HDF5 versions are supported at this time.
+    Downloads 6S from https://github.com/isofit/6S. Only HDF5 versions are supported at this time.
 
     \b
     Run `isofit download paths` to see default path locations.
     There are two ways to specify output directory:
-        - `isofit --sixs /path/sixs download sixs`: Override the ini file. This will save the provided path for future reference.
+        - `isofit --path sixs /path/sixs download sixs`: Override the ini file. This will save the provided path for future reference.
         - `isofit download sixs --path /path/sixs`: Temporarily set the output location. This will not be saved in the ini and may need to be manually set.
     It is recommended to use the first style so the download path is remembered in the future.
     """
-    if kwargs.get("overwrite"):
+    if kwargs.get("make"):
+        path = kwargs.get("path")
+        if path is None:
+            path = env.sixs
+
+        print(f"Making 6S: {path}")
+        make(path, debug=debug_make)
+        print(f"Finished")
+    elif kwargs.get("overwrite"):
         download(**kwargs)
     else:
         update(**kwargs)

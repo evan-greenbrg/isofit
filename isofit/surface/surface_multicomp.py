@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import numpy as np
 from scipy.linalg import block_diag, norm
+from scipy.ndimage import gaussian_filter1d
 
-from isofit.core.common import svd_inv
+from isofit.core.common import svd_inv_sqrt
 from isofit.surface.surface import Surface
 
 
@@ -32,8 +33,7 @@ class MultiComponentSurface(Surface):
     covariance matrices.
 
     To evaluate the probability of a new spectrum, we calculate the
-    Mahalanobis distance to each component cluster, and use that as our
-    Multivariate Gaussian surface model.
+    distance to each component cluster.
     """
 
     def __init__(self, full_config: Config):
@@ -45,9 +45,14 @@ class MultiComponentSurface(Surface):
 
         # Models are stored as dictionaries in .mat format
         # TODO: enforce surface_file existence in the case of multicomponent_surface
-        self.components = list(zip(self.model_dict["means"], self.model_dict["covs"]))
-        self.n_comp = len(self.components)
+        self.component_means = self.model_dict["means"]
+        self.component_covs = self.model_dict["covs"]
+
+        self.n_comp = len(self.component_means)
         self.wl = self.model_dict["wl"][0]
+        self.fwhm = (
+            self.model_dict["fwhm"][0] if len(self.model_dict.get("fwhm", [])) else []
+        )
         self.n_wl = len(self.wl)
 
         # Set up normalization method
@@ -71,17 +76,13 @@ class MultiComponentSurface(Surface):
         self.idx_ref = [np.argmin(abs(self.wl - w)) for w in np.squeeze(self.refwl)]
         self.idx_ref = np.array(self.idx_ref)
 
-        # Cache some important computations
-        self.Covs, self.Cinvs, self.mus = [], [], []
-        for i in range(self.n_comp):
-            Cov = self.components[i][1]
-            self.Covs.append(np.array([Cov[j, self.idx_ref] for j in self.idx_ref]))
-            self.Cinvs.append(svd_inv(self.Covs[-1]))
-            self.mus.append(self.components[i][0][self.idx_ref])
-
         # Variables retrieved: each channel maps to a reflectance model parameter
-        rmin, rmax = 0, 2.0
-        self.statevec_names = ["RFL_%04i" % int(w) for w in self.wl]
+        rmin, rmax = -0.05, 2.0
+        self.statevec_names = [
+            "RFL_%04i_%.3f" % (float(w), float(str(v % 1)))
+            for w, v in zip(self.wl, self.wl)
+        ]
+
         self.idx_surface = np.arange(len(self.statevec_names))
 
         # Change this if you don't want to analytical solve for all the full statevector elements.
@@ -96,8 +97,38 @@ class MultiComponentSurface(Surface):
         # Surface specific attributes. Can override in inheriting classes
         self.full_glint = False
 
+        # Cache some important computations
+        self.Covs, self.Cinvs, self.mus = [], [], []
+        self.Sa_inv_normalized, self.Sa_inv_sqrt_normalized = [], []
+        nprefix = self.idx_lamb[0]
+        nsuffix = len(self.statevec_names) - self.idx_lamb[-1] - 1
+        for i in range(self.n_comp):
+            Cov = self.component_covs[i]
+            self.Covs.append(np.array([Cov[j, self.idx_ref] for j in self.idx_ref]))
+            self.Cinvs.append(svd_inv_sqrt(self.Covs[-1])[0])
+            self.mus.append(self.component_means[i][self.idx_ref])
+
+            # Caching the normalized Sa inv and Sa inv sqrt
+            Cov_full = block_diag(
+                np.zeros((nprefix, nprefix)),
+                self.component_covs[i],
+                np.zeros((nsuffix, nsuffix)),
+            )
+            Cov_normalized = Cov_full / np.mean(np.diag(Cov_full))
+            Cinv_normalized, Cinv_sqrt_normalized = svd_inv_sqrt(Cov_normalized)
+            self.Sa_inv_normalized.append(Cinv_normalized)
+            self.Sa_inv_sqrt_normalized.append(Cinv_sqrt_normalized)
+
+        # Determine surface derivatives depending on definitions for reflectance used
+        if self.use_background_rfl:
+            self.drdn_drfl = self.drdn_drfl_heterogeneous_bgrfl
+            self.evaluate_theta = self.evaluate_theta_heterogeneous_bgrfl
+        else:
+            self.drdn_drfl = self.drdn_drfl_homogeneous_bgrfl
+            self.evaluate_theta = self.evaluate_theta_homogeneous_bgrfl
+
     def component(self, x, geom):
-        """We pick a surface model component using the Mahalanobis distance.
+        """We pick a surface model component using a distance metric.
 
         This always uses the Lambertian (non-specular) version of the
         surface reflectance. If the forward model initialize via heuristic
@@ -120,16 +151,21 @@ class MultiComponentSurface(Surface):
         lamb_ref = lamb[self.idx_ref]
         lamb_ref = lamb_ref / self.norm(lamb_ref)
 
-        # Mahalanobis or Euclidean distances
-        mds = []
-        for ci in range(self.n_comp):
-            ref_mu = self.mus[ci]
-            ref_Cinv = self.Cinvs[ci]
-            if self.selection_metric == "Mahalanobis":
-                md = (lamb_ref - ref_mu).T.dot(ref_Cinv).dot(lamb_ref - ref_mu)
-            else:
-                md = sum(pow(lamb_ref - ref_mu, 2))
-            mds.append(md)
+        # Only support euclidean distance comparrison for now
+        if self.selection_metric == "SGA":
+            mds = self.spectral_gradient_angle(lamb_ref, np.array(self.mus))
+        elif self.selection_metric == "SpecAngle":
+            mds = self.spectral_angle_distance(lamb_ref, np.array(self.mus))
+        elif self.selection_metric == "Euclidean":
+            mds = self.euclidean_distance(
+                lamb_ref,
+                np.array(self.mus),
+            )
+        else:
+            raise ValueError(
+                "Surface component selection metric not valid:", self.selection_metric
+            )
+
         closest = np.argmin(mds)
 
         if (
@@ -151,7 +187,7 @@ class MultiComponentSurface(Surface):
         lamb_ref = lamb[self.idx_ref]
         mu = np.zeros(self.n_state)
         ci = self.component(x_surface, geom)
-        lamb_mu = self.components[ci][0]
+        lamb_mu = self.component_means[ci]
         lamb_mu = lamb_mu * self.norm(lamb_ref)
         mu[self.idx_lamb] = lamb_mu
 
@@ -165,21 +201,26 @@ class MultiComponentSurface(Surface):
         lamb = self.calc_lamb(x_surface, geom)
         lamb_ref = lamb[self.idx_ref]
         ci = self.component(x_surface, geom)
-        Cov = self.components[ci][1]
-        Cov = Cov * (self.norm(lamb_ref) ** 2)
+        Cov = self.component_covs[ci]
+        Sa_unnormalized = Cov * (self.norm(lamb_ref) ** 2)
+
+        # select the Sa inverse from the list of components
+        Sa_inv_normalized = self.Sa_inv_normalized[ci]
+        Sa_inv_sqrt_normalized = self.Sa_inv_sqrt_normalized[ci]
 
         # If there are no other state vector elements, we're done.
         if len(self.statevec_names) == len(self.idx_lamb):
 
-            return Cov
+            return Sa_unnormalized, Sa_inv_normalized, Sa_inv_sqrt_normalized
 
         # Embed into a larger state vector covariance matrix
         nprefix = self.idx_lamb[0]
         nsuffix = len(self.statevec_names) - self.idx_lamb[-1] - 1
         Cov_prefix = np.zeros((nprefix, nprefix))
         Cov_suffix = np.zeros((nsuffix, nsuffix))
+        Sa_unnormalized = block_diag(Cov_prefix, Sa_unnormalized, Cov_suffix)
 
-        return block_diag(Cov_prefix, Cov, Cov_suffix)
+        return Sa_unnormalized, Sa_inv_normalized, Sa_inv_sqrt_normalized
 
     def fit_params(self, rfl_meas, geom, *args):
         """Given a reflectance estimate, fit a state vector."""
@@ -242,10 +283,18 @@ class MultiComponentSurface(Surface):
 
         return np.concatenate((prefix, dlamb, suffix), axis=1)
 
-    def drdn_drfl(self, L_tot, s_alb, rho_dif_dir):
+    def drdn_drfl_heterogeneous_bgrfl(
+        self, L_tot, s_alb, rho_dif_dir, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
+    ):
         """Partial derivative of radiance with respect to
-        surface reflectance"""
+        surface reflectance, treating dir-dif and dif-dif as constants."""
+        return L_dir_dir + (L_dif_dir / (1.0 - s_alb * rho_dif_dir))
 
+    def drdn_drfl_homogeneous_bgrfl(
+        self, L_tot, s_alb, rho_dif_dir, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
+    ):
+        """Partial derivative of radiance with respect to
+        surface reflectance (dir_dir=dir_dif=dif_dir=dif_dif)."""
         return L_tot / ((1.0 - s_alb * rho_dif_dir) ** 2)
 
     def calc_Ls(self, x_surface, geom):
@@ -279,7 +328,10 @@ class MultiComponentSurface(Surface):
         s_alb,
         t_total_up,
         L_tot,
-        L_down_dir,
+        L_dir_dir=None,
+        L_dir_dif=None,
+        L_dif_dir=None,
+        L_dif_dif=None,
     ):
         """Derivative of radiance with respect to
         full surface vector"""
@@ -288,7 +340,15 @@ class MultiComponentSurface(Surface):
         # Dimensions should be (len(RT.wl), len(x_surface))
         # which is correctly handled by the instrument resampling
         drdn_dsurface = np.zeros(drfl_dsurface.shape)
-        drdn_drfl = self.drdn_drfl(L_tot, s_alb, rho_dif_dir)
+        drdn_drfl = self.drdn_drfl(
+            L_tot,
+            s_alb,
+            rho_dif_dir,
+            L_dir_dir=L_dir_dir,
+            L_dir_dif=L_dir_dif,
+            L_dif_dir=L_dif_dir,
+            L_dif_dif=L_dif_dif,
+        )
 
         drdn_dsurface[:, : self.n_wl] = np.multiply(
             drdn_drfl[:, np.newaxis], drfl_dsurface[:, : self.n_wl]
@@ -301,11 +361,9 @@ class MultiComponentSurface(Surface):
 
     def analytical_model(
         self,
-        background,
-        L_down_dir,
-        L_down_dif,
         L_tot,
         geom,
+        s_alb=None,
         L_dir_dir=None,
         L_dir_dif=None,
         L_dif_dir=None,
@@ -313,19 +371,42 @@ class MultiComponentSurface(Surface):
     ):
         """
         Linearization of the surface reflectance terms to use in the
-        AOE inner loop (see Susiluoto, 2025). We set the quadratic
-        spherical albedo term to a constant background, which
-        simplifies the linearization
-        background = s * rho_bg
+        AOE inner loop (see Susiluoto, 2025).
         """
-        # If you ignore multi-scattering
-        theta = L_tot + (L_tot * background / (1 - background))
-        # theta = L_tot
+
+        theta = self.evaluate_theta(
+            s_alb, geom, L_tot, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
+        )
 
         H = np.eye(self.n_wl, self.n_wl)
         H = theta[:, np.newaxis] * H
 
         return H
+
+    def evaluate_theta_homogeneous_bgrfl(
+        self,
+        s_alb,
+        geom,
+        L_tot,
+        L_dir_dir,
+        L_dir_dif,
+        L_dif_dir,
+        L_dif_dif,
+    ):
+        return L_tot + (L_tot * (geom.bg_rfl * s_alb) / (1 - (geom.bg_rfl * s_alb)))
+
+    def evaluate_theta_heterogeneous_bgrfl(
+        self,
+        s_alb,
+        geom,
+        L_tot,
+        L_dir_dir,
+        L_dir_dif,
+        L_dif_dir,
+        L_dif_dif,
+    ):
+
+        return L_dir_dir + L_dif_dir
 
     def summarize(self, x_surface, geom):
         """Summary of state vector."""
@@ -334,3 +415,26 @@ class MultiComponentSurface(Surface):
             return ""
 
         return "Component: %i" % self.component(x_surface, geom)
+
+    @staticmethod
+    def euclidean_distance(lamb_ref, mus):
+        return np.sum(np.power(lamb_ref[np.newaxis, :] - mus, 2), axis=1)
+
+    @staticmethod
+    def spectral_angle_distance(lamb_ref, mus):
+        cos_theta = np.einsum("k,ik->i", lamb_ref, mus) / (
+            np.linalg.norm(lamb_ref) * np.linalg.norm(mus, axis=1)
+        )
+
+        return np.arccos(np.clip(cos_theta, -1.0, 1.0))
+
+    def spectral_gradient_angle(self, lamb_ref, mus):
+        def gradient(wl, val, sigma=2):
+            val = gaussian_filter1d(val, sigma=sigma)
+            return np.gradient(val, wl)
+
+        grads = np.array([gradient(self.wl[self.idx_ref], mu) for mu in mus])
+
+        return self.spectral_angle_distance(
+            gradient(self.wl[self.idx_ref], lamb_ref), grads
+        )

@@ -63,7 +63,7 @@ class MCMCInversion(Inversion):
             return -np.Inf
 
         # Prior term
-        Sa = self.fm.Sa(x, geom)
+        Sa, _, _ = self.fm.Sa(x, geom)
         xa = self.fm.xa(x, geom)
         pa = self.stable_mvnpdf(xa, Sa, x)
 
@@ -71,7 +71,7 @@ class MCMCInversion(Inversion):
         Seps = self.fm.Seps(x, rdn_meas, geom)
         Seps_win = np.array([Seps[i, self.winidx] for i in self.winidx])
 
-        # Get RT quantities
+        # Get atmsopheric quantities
         rdn_est = self.fm.calc_meas(x=x, geom=geom)
         pm = self.stable_mvnpdf(rdn_est[self.winidx], Seps_win, rdn_meas[self.winidx])
         return pa + pm

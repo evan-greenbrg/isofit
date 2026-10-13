@@ -23,6 +23,10 @@ name: Test 'pip' Package
 
 on:
   workflow_call:
+    inputs:
+      cache-key:
+        required: true
+        type: string
 
 # concurrency:
 #   group: ${{ github.workflow }}-${{ github.ref }}
@@ -30,53 +34,57 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
         pytest-flags: ["-m unmarked", "-m slow", "-m examples"]
-
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       # Pull the cache on every runner
       - name: Cached Extras
         id: cache-extras
         uses: actions/cache/restore@v4
         with:
-          path: ~/.isofit
-          key: cache-extras
+          path: .isofit
+          key: ${{ inputs.cache-key }}
           fail-on-cache-miss: true
+          enableCrossOsArchive: true
 
-      - uses: actions/checkout@v3
+      - name: Move .isofit
+        shell: bash
+        run: mv .isofit ~/.isofit
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.ref }}
 
       - name: Print concurrency group
-        run: echo '${{ github.ref }}'
+        run: echo '${{ github.event.pull_request.head.ref }}'
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
         with:
+          version: "0.9.25"
           python-version: ${{ matrix.python-version }}
-          cache: 'pip'
-          cache-dependency-path: pyproject.toml
+          activate-environment: true
 
-      - name: Install ISOFIT and most software dependencies
+      - name: Install ISOFIT
         shell: bash
         run: |
+          uv sync --extra test
 
-          # Python packaging dependencies. The presence of 'wheel' triggers
-          # a lot of new Python packaging machinery that will eventually
-          # become the default.
-          python3 -m pip install pip setuptools wheel --upgrade
-          python3 --version
-          python3 -m pip show pip setuptools wheel
-
-          # Install 'isofit'
-          python3 -m pip install --editable ".[test]"
-
-          # Ensure ISOFIT has been installed
-          python3 -c "import isofit; print(isofit.__file__)"
+      # Examples are built for ubuntu runners, Windows needs to rebuild every time
+      - name: Format for Windows
+        shell: bash
+        if: runner.os == 'Windows'
+        run: |
+          isofit --base ~/.isofit build
+          isofit download sixs --make --debug-make
 
       - name: Execute tests
         shell: bash
         run: |
-          python3 -m pytest -v -s "${{ matrix.pytest-flags }}"
+          pytest -v -s "${{ matrix.pytest-flags }}"

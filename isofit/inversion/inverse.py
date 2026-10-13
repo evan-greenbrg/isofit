@@ -46,6 +46,9 @@ class Inversion:
         self.hashtable = OrderedDict()  # Hash table for caching inverse matrices
         self.max_table_size = full_config.implementation.max_hash_table_size
         self.state_indep_S_hat = False
+        self.per_pixel_heuristic_prior = (
+            full_config.implementation.per_pixel_heuristic_prior
+        )
 
         self.windows = config.windows  # Retrieval windows
         self.mode = full_config.implementation.mode
@@ -135,15 +138,11 @@ class Inversion:
 
         x = self.full_statevector(x_free)
         xa = self.fm.xa(x, geom)
-        Sa = self.fm.Sa(x, geom)
+        Sa, Sa_inv, Sa_inv_sqrt = self.fm.Sa(x, geom)
 
         # If there aren't any fixed parameters, we just directly
         if self.x_fixed is None or self.grid_as_starting_points:
-            Sa_inv, Sa_inv_sqrt = svd_inv_sqrt(
-                Sa, hashtable=self.hashtable, max_hash_size=self.max_table_size
-            )
             return xa, Sa, Sa_inv, Sa_inv_sqrt
-
         else:
             # otherwise condition on fixed variables
             # TODO: could make the below calculation without the svd_inv (using full initial inversion),
@@ -162,10 +161,8 @@ class Inversion:
         its square root (for non-quadratic error residual calculation)."""
 
         xa = self.fm.xa(x, geom)
-        Sa = self.fm.Sa(x, geom)
-        Sa_inv, Sa_inv_sqrt = svd_inv_sqrt(
-            Sa, hashtable=self.hashtable, max_hash_size=self.max_table_size
-        )
+        Sa, Sa_inv, Sa_inv_sqrt = self.fm.Sa(x, geom)
+
         return xa, Sa, Sa_inv, Sa_inv_sqrt
 
     def calc_posterior(self, x, geom, meas):
@@ -173,12 +170,10 @@ class Inversion:
         both on the location in the state space and the radiance (via noise)."""
 
         xa = self.fm.xa(x, geom)
-        Sa = self.fm.Sa(x, geom)
-        Sa_inv = svd_inv(
-            Sa, hashtable=self.hashtable, max_hash_size=self.max_table_size
-        )
+        Sa, Sa_inv, Sa_inv_sqrt = self.fm.Sa(x, geom)
         K = self.fm.K(x, geom)
         Seps = self.fm.Seps(x, meas, geom)
+
         Seps_inv = svd_inv(
             Seps, hashtable=self.hashtable, max_hash_size=self.max_table_size
         )
@@ -342,20 +337,24 @@ class Inversion:
 
             x0 = x0[self.inds_free]
 
-            # Catch any state vector elements outside of bounds
-            lower_bound_violation = x0 < self.fm.bounds[0][self.inds_free]
-            x0[lower_bound_violation] = (
-                self.fm.bounds[0][self.inds_free][lower_bound_violation] + eps
-            )
+            # Could avoid this if-else and always save values to geom, just
+            # don't use them in cases where --per_pixel_heuristic_prior = False
+            if self.per_pixel_heuristic_prior:
+                # Set bounds - Should high geom directly
+                bounds = self.fm.heuristic_bounds(geom)
+                self.least_squares_params["bounds"] = bounds
+            else:
+                bounds = self.fm.bounds
 
-            upper_bound_violation = x0 > self.fm.bounds[1][self.inds_free]
-            x0[upper_bound_violation] = (
-                self.fm.bounds[1][self.inds_free][upper_bound_violation] - eps
-            )
-            del lower_bound_violation, upper_bound_violation
+            x0 = self.fm.clip_bounds(x0, bounds, inds_free=self.inds_free, eps=eps)
 
             # Find the full state vector with bounds checked
             x = self.full_statevector(x0)
+
+            # Heuristic prior means are based on initial guess
+            # Saving here will inherit the bounds check that comes before it.
+            if self.per_pixel_heuristic_prior:
+                self.fm.update_heuristic_prior_means(x, geom)
 
             # Regardless of anything we did for the heuristic guess, bring the
             # static preseed back into play (only does anything if inds_preseed
@@ -365,7 +364,7 @@ class Inversion:
 
             # Record initializaation state
             geom.x_surf_init = x[self.fm.idx_surface]
-            geom.x_RT_init = x[self.fm.idx_RT]
+            geom.x_atmosphere_init = x[self.fm.idx_atmosphere]
 
             # Seps is the covariance of "observation noise" including both
             # measurement noise from the instrument as well as variability due to

@@ -92,7 +92,6 @@ class Isofit:
             "_temp_dir": self.config.implementation.ray_temp_dir,
             "ignore_reinit_error": self.config.implementation.ray_ignore_reinit_error,
             "include_dashboard": self.config.implementation.ray_include_dashboard,
-            "local_mode": self.config.implementation.n_cores == 1,
         }
 
         # We can only set the num_cpus if running on a single-node
@@ -177,9 +176,9 @@ class Isofit:
         input_config = deepcopy(self.config)
 
         # Loop through index pairs and run workers
-        outer_loop_start_time = time.time()
-
-        cache_RT = None
+        loop_total_time = 0
+        loop_total_spectra = 0
+        cache_atmosphere = None
         surface_index = index_spectra_by_surface(input_config, index_pairs)
         for i, (surface_class_str, class_idx_pairs) in enumerate(surface_index.items()):
             logging.info(f"Running surfaces: {surface_class_str}")
@@ -215,7 +214,8 @@ class Isofit:
             )
 
             # Set forward model
-            fm = ForwardModel(config, cache_RT=cache_RT)
+            fm = ForwardModel(config, cache_atmosphere=cache_atmosphere)
+            fm.match_statevector(self.full_statevector)
 
             logging.debug(f"Surface: {surface_class_str}")
 
@@ -251,11 +251,15 @@ class Isofit:
                 )
             )
 
-            total_time = time.time() - start_time
+            loop_total_time += time.time() - start_time
+            loop_total_spectra += n_iter
             logging.info(f"Pixel class: {surface_class_str} inversions complete.")
-            logging.info(f"{round(total_time,2)}s total")
-            logging.info(f"{round(n_iter/total_time,4)} spectra/s")
-            logging.info(f"{round(n_iter/total_time/n_workers,4)} spectra/s/core")
+            logging.info("Running totals")
+            logging.info(f"{round(loop_total_time,2)}s total")
+            logging.info(f"{round(loop_total_spectra/loop_total_time,4)} spectra/s")
+            logging.info(
+                f"{round(loop_total_spectra/loop_total_time/n_workers,4)} spectra/s/core"
+            )
 
             # Not sure if it's best practice to null out these vars
             self.workers = None
@@ -263,17 +267,17 @@ class Isofit:
 
             # Cache RT
             if not i:
-                cache_RT = fm.RT
+                cache_atmosphere = fm.atmosphere
 
             del fm
 
         if len(index_pairs):
-            outer_loop_total_time = time.time() - outer_loop_start_time
             logging.info(f"All Inversions complete.")
-            logging.info(f"{round(outer_loop_total_time,2)}s total")
-            logging.info(f"{round(total_samples/outer_loop_total_time,4)} spectra/s")
+            logging.info("Final totals")
+            logging.info(f"{round(loop_total_time,2)}s total")
+            logging.info(f"{round(loop_total_spectra/loop_total_time,4)} spectra/s")
             logging.info(
-                f"{round(total_samples/outer_loop_total_time/n_workers,4)} spectra/s/core"
+                f"{round(loop_total_spectra/loop_total_time/n_workers,4)} spectra/s/core"
             )
 
 
@@ -335,14 +339,21 @@ class Worker(object):
             if input_data is not None:
                 nan_locs = np.where(np.isnan(input_data.meas))
                 if len(nan_locs) > 0:
-                    non_nan_locs = np.where(np.isnan(input_data.meas) == False)
-                    interp = scipy.interpolate.interp1d(
-                        self.io.meas_wl[non_nan_locs],
-                        input_data.meas[non_nan_locs],
-                        kind="linear",
-                        fill_value="extrapolate",
-                    )
-                    input_data.meas = interp(self.io.meas_wl)
+                    if len(nan_locs) > 0.25 * len(input_data.meas):
+                        logging.exception(
+                            f"Input data gap >25% for pixel at index ({row}, {col}). "
+                            f"Skipping inversion. Results for this pixel will be all zeros."
+                        )
+                        continue
+                    else:
+                        non_nan_locs = np.where(np.isnan(input_data.meas) == False)
+                        interp = scipy.interpolate.interp1d(
+                            self.io.meas_wl[non_nan_locs],
+                            input_data.meas[non_nan_locs],
+                            kind="linear",
+                            fill_value="extrapolate",
+                        )
+                        input_data.meas = interp(self.io.meas_wl)
 
                 logging.debug("Run model")
                 # The inversion returns a list of states, which are

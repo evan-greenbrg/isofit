@@ -15,8 +15,8 @@ from spectral import envi
 
 import isofit.utils.template_construction as tmpl
 from isofit import ray
-from isofit.core.common import envi_header, resample_spectrum, svd_inv
-from isofit.core.fileio import IO, initialize_output, write_bil_chunk
+from isofit.core.common import envi_header, load_esd, resample_spectrum, svd_inv
+from isofit.core.fileio import initialize_output, write_bil_chunk
 from isofit.core.geometry import Geometry
 from isofit.core.multistate import SurfaceMapping
 from isofit.data import env
@@ -106,7 +106,7 @@ class Worker(object):
         )
 
         self.component = Component(model_dict)
-        self.esd = IO.load_esd()
+        self.esd = load_esd()
         self.dayofyear = dayofyear
 
         self.wl = wl
@@ -130,9 +130,7 @@ class Worker(object):
         for r in range(start_line, stop_line):
             for c in range(output.shape[1]):
                 meas = self.rdn[r, c, :]
-                geom = Geometry(
-                    obs=self.obs[r, c, :], loc=self.loc[r, c, :], esd=self.esd
-                )
+                geom = Geometry(obs=self.obs[r, c, :], loc=self.loc[r, c, :])
                 coszen = np.cos(np.deg2rad(geom.solar_zenith))
 
                 num = meas * np.pi
@@ -364,6 +362,7 @@ def multicomponent_classification(
             "data type": 4,
             "file type": "ENVI Standard",
             "byte order": 0,
+            "band names": ["Classification"],
         },
         out_file,
         (rdns[0], 1, rdns[1]),
@@ -371,14 +370,12 @@ def multicomponent_classification(
         samples=rdn_meta["samples"],
         interleave="bil",
         bands="1",
-        band_names=["Classification"],
         description=("Per-pixel multicomponent classification"),
     )
 
     # Ray initialization
     ray_dict = {
         "ignore_reinit_error": True,
-        "local_mode": n_cores == 1,
         "address": ray_address,
         "include_dashboard": False,
         "_temp_dir": ray_temp_dir,

@@ -17,6 +17,7 @@ import ray
 from spectral.io import envi
 
 import isofit.utils.template_construction as tmpl
+from isofit.atmosphere.atmosphere import modtran_water_upperbound_polynomials
 from isofit.core import isofit, units
 from isofit.core.common import envi_header
 from isofit.debug.resource_tracker import FileResources
@@ -30,6 +31,7 @@ from isofit.utils import (
     segment,
 )
 from isofit.utils.skyview import skyview
+from isofit.utils.adjacency import background_reflectance
 
 EPS = 1e-6
 CHUNKSIZE = 256
@@ -49,6 +51,7 @@ SUPPORTED_SENSORS = [
     "oci",
     "tanager",
     "av5",
+    "av4",
 ]
 RTM_CLEANUP_LIST = [
     "*r_k",
@@ -82,6 +85,8 @@ def apply_oe(
     rdn_factors_path=None,
     atmosphere_type="ATM_MIDLAT_SUMMER",
     channelized_uncertainty_path=None,
+    instrument_noise_path=None,
+    dn_uncertainty_file=None,
     model_discrepancy_path=None,
     lut_config_file=None,
     multiple_restarts=False,
@@ -105,9 +110,14 @@ def apply_oe(
     interpolate_inplace=False,
     skyview_factor=None,
     resources=False,
+    retrieve_co2=False,
+    use_background_rfl=False,
+    eof_path=None,
+    terrain_style="dem",
+    per_pixel_heuristic_prior=False,
 ):
-    """\
-    Applies OE over a flightline using a radiative transfer engine. This executes
+    """
+    Applies OE over a flightline using an atmospheric radiative transfer engine. This executes
     ISOFIT in a generalized way, accounting for the types of variation that might be
     considered typical.
 
@@ -115,7 +125,6 @@ def apply_oe(
     geometry lookup tables and provide a heuristic means of determining atmospheric
     water ranges.
 
-    \b
     Parameters
     ----------
     input_radiance : str
@@ -151,10 +160,17 @@ def apply_oe(
     rdn_factors_path : str, default=None
         Specify a radiometric correction factor, if desired
     atmosphere_type : str, default="ATM_MIDLAT_SUMMER"
-        Atmospheric profile to be used for MODTRAN simulations.  Unused for other
-        radiative transfer models.
+        Atmospheric profile to be used for MODTRAN and libRadtran simulations only.
+        However, if presolve mode enabled this is used to inform max water
+        column vapor for any atmospheric radiative transfer model. Valid options include:
+        ATM_MIDLAT_SUMMER, ATM_TROPICAL, ATM_MIDLAT_WINTER,
+        ATM_SUBARC_SUMMER, ATM_SUBARC_WINTER, or ATM_US_STANDARD_1976.
     channelized_uncertainty_path : str, default=None
-        Path to a channelized uncertainty file
+        Path to a wavelength-specific channelized uncertainty file - used to augment Sy in the OE formalism
+    instrument_noise_path : str, default=None
+        Path to a wavelength-specific instrument noise file, used to derive per-wavelength NEDL / SNR
+    dn_uncertainty_file:  str, default=None
+        Path to a linearity .mat file to augment S matrix with linearity uncertainty
     model_discrepancy_path : str, default=None
         Modifies S_eps in the OE formalism as the Gamma additive term, as:
         S_eps = Sy + Kb.dot(self.Sb).dot(Kb.T) + Gamma
@@ -237,8 +253,16 @@ def apply_oe(
         Please note data must range from 0-1.
     resources : bool, default=False
         Enables the system resource tracker. Must also have the log_file set.
+    retrieve_co2 : bool, default=False
+        Flag to retrieve CO2 in the state vector. Only available with emulator at the moment.
+    use_background_rfl : bool, default=False
+        Flag to calculate background reflectance based on presolve. Presolve must also be turned on.
+    eof_path : str, default=None
+        Add 1 or 2 Empirical Orthogonal Functions to the state vector.  File is a 1-2 column text file
+        with one number per instrument channel.
+    terrain_style : str, default=dem
+        Flag to set the terrain style.  dem uses provided obs values, flat sets the surface to the spheroid
 
-    \b
     References
     ----------
     D.R. Thompson, A. Braverman,P.G. Brodrick, A. Candela, N. Carbon, R.N. Clark,D. Connelly, R.O. Green, R.F.
@@ -246,35 +270,31 @@ def apply_oe(
     D.S. Wettergreen. Quantifying Uncertainty for Remote Spectroscopy of Surface Composition. Remote Sensing of
     Environment, 2020. doi: https://doi.org/10.1016/j.rse.2020.111898.
 
-    \b
     sRTMnet emulator:
     P.G. Brodrick, D.R. Thompson, J.E. Fahlen, M.L. Eastwood, C.M. Sarture, S.R. Lundeen, W. Olson-Duvall,
     N. Carmon, and R.O. Green. Generalized radiative transfer emulation for imaging spectroscopy reflectance
     retrievals. Remote Sensing of Environment, 261:112476, 2021.doi: 10.1016/j.rse.2021.112476.
     """
-    use_superpixels = empirical_line or analytical_line
+    use_superpixels = empirical_line or analytical_line or use_background_rfl
     use_multisurface = True if classify_multisurface or surface_class_file else False
 
     # Determine if we run in multipart-transmittance (4c) mode
     if emulator_base is not None:
         if emulator_base.endswith(".jld2"):
             multipart_transmittance = False
+
+        elif emulator_base.endswith(".h5"):
+            multipart_transmittance = False
+
+        elif emulator_base.endswith(".6c"):
+            multipart_transmittance = True
+
         else:
-            aux = np.load(
-                os.path.abspath(os.path.splitext(emulator_base)[0] + "_aux.npz")
-            )
-            if (
-                "transm_down_dir"
-                and "transm_down_dif"
-                and "transm_up_dir"
-                and "transm_up_dif" in aux["rt_quantities"]
-            ):
-                multipart_transmittance = True
-            else:
-                multipart_transmittance = False
-            del aux
+            raise ValueError("Invalid emulator_base extension. Use .h5, .6c, or .jld2")
+
     else:
-        # This is the MODTRAN case. Do we want to enable the 4c mode by default?
+        # This is the MODTRAN case.
+        # Do we want to enable the 4c mode by default?
         multipart_transmittance = True
 
     if sensor not in SUPPORTED_SENSORS:
@@ -293,6 +313,19 @@ def apply_oe(
             raise ValueError(
                 "If num_neighbors has multiple elements, only --analytical_line is valid"
             )
+
+    if use_background_rfl and not multipart_transmittance:
+        raise ValueError(
+            "ApplyOE must use multi-part transmittance to enable heterogeneous background reflectance."
+        )
+
+    # Load in water column upper bound polynomials
+    modtran_polynomials_dict = modtran_water_upperbound_polynomials()
+    if atmosphere_type not in modtran_polynomials_dict:
+        keys = ", ".join(modtran_polynomials_dict.keys())
+        raise ValueError(
+            f"Invalid atmosphere_type '{atmosphere_type}'. Must be one of: {keys}"
+        )
 
     if os.path.isdir(working_directory) is False:
         os.mkdir(working_directory)
@@ -403,15 +436,25 @@ def apply_oe(
         model_discrepancy_path=model_discrepancy_path,
         aerosol_climatology_path=aerosol_climatology_path,
         channelized_uncertainty_path=channelized_uncertainty_path,
+        instrument_noise_path=instrument_noise_path,
         ray_temp_dir=ray_temp_dir,
         interpolate_inplace=interpolate_inplace,
         skyview_factor=skyview_factor,
         subs=True if analytical_line or empirical_line else False,
         classify_multisurface=classify_multisurface,
+        use_background_rfl=use_background_rfl,
+        dn_uncertainty_file=dn_uncertainty_file,
+        eof_path=eof_path,
     )
     paths.make_directories()
     paths.stage_files()
     logging.info("...file/directory setup complete")
+
+    remove_bgrfl_file = False
+    if use_background_rfl and not presolve and not exists(paths.bgrfl_working_path):
+        raise ValueError(
+            "Background reflectance can only be computed if presolve is turned on."
+        )
 
     # Based on the sensor type, get appropriate year/month/day info from initial condition.
     # We'll adjust for line length and UTC day overrun later
@@ -508,10 +551,10 @@ def apply_oe(
             elevation_lut_grid[elevation_lut_grid < 0] = 0
             elevation_lut_grid = np.unique(elevation_lut_grid)
             if len(elevation_lut_grid) == 1:
-                elevation_lut_grid = None
                 mean_elevation_km = elevation_lut_grid[
                     0
                 ]  # should be 0, but just in case
+                elevation_lut_grid = None
             logging.info(
                 "Scene contains target lut grid elements < 0 km, and uses 6s (via"
                 " sRTMnet).  6s does not support targets below sea level in km units. "
@@ -614,6 +657,7 @@ def apply_oe(
                 paths.surface_class_subs_path,
                 reducers.class_priority,
             ),
+            (paths.svf_working_path, paths.svf_subs_path, reducers.band_mean),
         ]:
             if inp and not exists(outp):
                 logging.info("Extracting " + outp)
@@ -631,6 +675,21 @@ def apply_oe(
             else:
                 logging.info(f"Skipping {inp}, because is not a path.")
 
+    config_params = {
+        "paths": paths,
+        "n_cores": n_cores,
+        "use_superpixels": use_superpixels,
+        "surface_category": surface_category,
+        "emulator_base": emulator_base,
+        "uncorrelated_radiometric_uncertainty": uncorrelated_radiometric_uncertainty,
+        "prebuilt_lut_path": prebuilt_lut,
+        "inversion_windows": INVERSION_WINDOWS,
+        "multipart_transmittance": multipart_transmittance,
+        "segmentation_size": segmentation_size,
+        "terrain_style": terrain_style,
+        "per_pixel_heuristic_prior": per_pixel_heuristic_prior,
+        "use_background_rfl": use_background_rfl,
+    }
     if presolve:
         # write modtran presolve template
         tmpl.write_modtran_template(
@@ -648,30 +707,29 @@ def apply_oe(
             ihaze_type="AER_NONE",
         )
 
-        if emulator_base is None and prebuilt_lut is None:
-            max_water = tmpl.calc_modtran_max_water(paths)
+        if elevation_lut_grid is not None:
+            max_water_elevation = elevation_lut_grid[0]
         else:
-            max_water = 6
+            max_water_elevation = mean_elevation_km
+
+        max_water = modtran_polynomials_dict[atmosphere_type](max_water_elevation)
+
+        if use_superpixels:
+            h2o_path = paths.h2o_subs_path
+        else:
+            h2o_path = paths.h2o_working_path
 
         # run H2O grid as necessary
-        if not exists(envi_header(paths.h2o_subs_path)) or not exists(
-            paths.h2o_subs_path
-        ):
+        if not exists(envi_header(h2o_path)) or not exists(h2o_path):
             # Write the presolve connfiguration file
             h2o_grid = np.linspace(0.2, max_water - 0.01, 10).round(2)
             logging.info(f"Pre-solve H2O grid: {h2o_grid}")
             logging.info("Writing H2O pre-solve configuration file.")
-            tmpl.build_presolve_config(
-                paths=paths,
+
+            tmpl.build_config(
                 h2o_lut_grid=h2o_grid,
-                n_cores=n_cores,
-                use_superpixels=use_superpixels,
-                surface_category=surface_category,
-                emulator_base=emulator_base,
-                uncorrelated_radiometric_uncertainty=uncorrelated_radiometric_uncertainty,
-                prebuilt_lut_path=prebuilt_lut,
-                inversion_windows=INVERSION_WINDOWS,
-                multipart_transmittance=multipart_transmittance,
+                presolve=True,
+                **config_params,
             )
             """Currently not running presolve with either
             multisurface-mode or topography mode. Could easily change
@@ -696,7 +754,7 @@ def apply_oe(
         else:
             logging.info("Existing h2o-presolve solutions found, using those.")
 
-        h2o = envi.open(envi_header(paths.h2o_subs_path))
+        h2o = envi.open(envi_header(h2o_path))
         # Find the band that is H2O. Should be stable with constant H2O name
         h2o_band = [
             i for i, name in enumerate(h2o.metadata["band names"]) if name == "H2OSTR"
@@ -704,11 +762,22 @@ def apply_oe(
         h2o_est = h2o.read_band(h2o_band)[:].flatten()
 
         p05 = np.percentile(h2o_est[h2o_est > lut_params.h2o_min], 2)
+        p50 = np.percentile(h2o_est[h2o_est > lut_params.h2o_min], 50)
         p95 = np.percentile(h2o_est[h2o_est > lut_params.h2o_min], 98)
-        margin = (p95 - p05) * 0.5
 
-        lut_params.h2o_range[0] = max(lut_params.h2o_min, p05 - margin)
-        lut_params.h2o_range[1] = min(max_water, max(lut_params.h2o_min, p95 + margin))
+        margin = (p95 - p05) * 0.5
+        margin = max(margin, lut_params.h2o_spacing)
+        h2o_lut_min = max(lut_params.h2o_min, p05 - margin)
+        h2o_lut_max = min(max_water, max(lut_params.h2o_min, p95 + margin))
+        # This logic ensures range[1] - range[0] > spacing
+        if (np.abs(h2o_lut_max - h2o_lut_min)) < lut_params.h2o_spacing_min:
+            h2o_lut_min = max(lut_params.h2o_min, p50 - (0.5 * lut_params.h2o_spacing))
+            h2o_lut_max = min(
+                max_water, max(lut_params.h2o_min, p50 + (0.5 * lut_params.h2o_spacing))
+            )
+
+        lut_params.h2o_range[0] = h2o_lut_min
+        lut_params.h2o_range[1] = h2o_lut_max
 
     h2o_lut_grid = lut_params.get_grid(
         lut_params.h2o_range[0],
@@ -716,6 +785,10 @@ def apply_oe(
         lut_params.h2o_spacing,
         lut_params.h2o_spacing_min,
     )
+    # There must be an H2O LUT grid
+    assert (
+        h2o_lut_grid is not None
+    ), "H2O range < H2O spacing_min. Config must have H2O LUT grid"
 
     logging.info("Full (non-aerosol) LUTs:")
     logging.info(f"Elevation: {elevation_lut_grid}")
@@ -744,45 +817,85 @@ def apply_oe(
         )
 
         logging.info("Writing main configuration file.")
-        tmpl.build_main_config(
-            paths=paths,
-            lut_params=lut_params,
-            h2o_lut_grid=h2o_lut_grid,
-            elevation_lut_grid=(
-                elevation_lut_grid
-                if elevation_lut_grid is not None
-                else [mean_elevation_km]
-            ),
-            to_sensor_zenith_lut_grid=(
-                to_sensor_zenith_lut_grid
-                if to_sensor_zenith_lut_grid is not None
-                else [mean_to_sensor_zenith]
-            ),
-            to_sun_zenith_lut_grid=(
-                to_sun_zenith_lut_grid
-                if to_sun_zenith_lut_grid is not None
-                else [mean_to_sun_zenith]
-            ),
-            relative_azimuth_lut_grid=(
-                relative_azimuth_lut_grid
-                if relative_azimuth_lut_grid is not None
-                else [mean_relative_azimuth]
-            ),
-            mean_latitude=mean_latitude,
-            mean_longitude=mean_longitude,
-            dt=dt,
-            use_superpixels=use_superpixels,
-            n_cores=n_cores,
-            surface_category=surface_category,
-            emulator_base=emulator_base,
-            uncorrelated_radiometric_uncertainty=uncorrelated_radiometric_uncertainty,
-            multiple_restarts=multiple_restarts,
-            segmentation_size=segmentation_size,
-            pressure_elevation=pressure_elevation,
-            prebuilt_lut_path=prebuilt_lut,
-            inversion_windows=INVERSION_WINDOWS,
-            multipart_transmittance=multipart_transmittance,
+
+        # add aerosol elements from climatology
+        aerosol_state_vector, aerosol_lut_grid, aerosol_model_path = (
+            tmpl.load_climatology(
+                paths.aerosol_climatology,
+                mean_latitude,
+                mean_longitude,
+                dt,
+                lut_params=lut_params,
+            )
         )
+        config_params["aerosol_model_file"] = aerosol_model_path
+        config_params["aerosol_lut_grid"] = aerosol_lut_grid
+        config_params["aerosol_state_vector"] = aerosol_state_vector
+
+        for gridkey, grid, mean in zip(
+            [
+                "elevation_lut_grid",
+                "to_sensor_zenith_lut_grid",
+                "to_sun_zenith_lut_grid",
+                "relative_azimuth_lut_grid",
+            ],
+            [
+                elevation_lut_grid,
+                to_sensor_zenith_lut_grid,
+                to_sun_zenith_lut_grid,
+                relative_azimuth_lut_grid,
+            ],
+            [
+                mean_elevation_km,
+                mean_to_sensor_zenith,
+                mean_to_sun_zenith,
+                mean_relative_azimuth,
+            ],
+        ):
+
+            config_params[gridkey] = grid if grid is not None else [mean]
+
+        config_params["multiple_restarts"] = (multiple_restarts,)
+        config_params["pressure_elevation"] = pressure_elevation
+        if retrieve_co2:
+            config_params["co2_lut_grid"] = lut_params.co2_range
+            config_params["retrieve_co2"] = True
+
+        # Super pixels set to False now after presolve if not using AOE
+        # This is here to allow presolve and bg_rfl to use superpixel speed up.
+        if not (analytical_line or empirical_line):
+            config_params["use_superpixels"] = False
+            use_superpixels = False
+
+        tmpl.build_config(
+            h2o_lut_grid=h2o_lut_grid,
+            **config_params,
+        )
+
+        if presolve and use_background_rfl:
+            # Only create background reflectance if it doesn't already exist in /data
+            # NOTE this may be useful for our single pixel pytests
+            if not exists(paths.bgrfl_working_path) or (
+                use_superpixels and not exists(paths.bgrfl_subs_path)
+            ):
+                logging.info("Preparing background reflectance...")
+                background_reflectance(
+                    input_radiance=input_radiance,
+                    input_loc=input_loc,
+                    input_obs=input_obs,
+                    paths=paths,
+                    mean_altitude_km=mean_altitude_km,
+                    mean_elevation_km=mean_elevation_km,
+                    smoothing_sigma=atm_sigma,
+                    use_slic_rfls=True,
+                    use_superpixels=use_superpixels,
+                    nodata_value=-9999,
+                    chunksize=CHUNKSIZE,
+                    logging_level=logging_level,
+                    log_file=log_file,
+                    n_cores=n_cores,
+                )
+                remove_bgrfl_file = True
 
         if config_only:
             logging.info("`config_only` enabled, exiting early")
@@ -839,6 +952,7 @@ def apply_oe(
                 output_rfl_file=paths.rfl_working_path,
                 output_unc_file=paths.uncert_working_path,
                 skyview_factor_file=paths.svf_working_path,
+                bgrfl_file=paths.bgrfl_working_path,
                 loglevel=logging_level,
                 logfile=log_file,
                 n_atm_neighbors=nneighbors,
@@ -846,6 +960,19 @@ def apply_oe(
                 smoothing_sigma=atm_sigma,
                 segmentation_size=segmentation_size,
             )
+    # Remove any other large temporary files created during ApplyOE
+    if remove_bgrfl_file:
+        bgrfl_files_to_remove = [
+            paths.bgrfl_working_path,
+            envi_header(paths.bgrfl_working_path),
+        ]
+        if use_superpixels:
+            bgrfl_files_to_remove.extend(
+                [paths.bgrfl_subs_path, envi_header(paths.bgrfl_subs_path)]
+            )
+        for f in bgrfl_files_to_remove:
+            if os.path.exists(f):
+                os.remove(f)
 
     logging.info("Done.")
     ray.shutdown()
@@ -855,7 +982,7 @@ def apply_oe(
 
 
 # Input arguments
-@click.command(name="apply_oe", help=apply_oe.__doc__, no_args_is_help=True)
+@click.command(name="apply_oe", no_args_is_help=True)
 @click.argument("input_radiance")
 @click.argument("input_loc")
 @click.argument("input_obs")
@@ -872,6 +999,8 @@ def apply_oe(
 @click.option("--rdn_factors_path")
 @click.option("--atmosphere_type", default="ATM_MIDLAT_SUMMER")
 @click.option("--channelized_uncertainty_path")
+@click.option("--instrument_noise_path", type=str, default=None)
+@click.option("--dn_uncertainty_file", "-dnf", type=str, default=None)
 @click.option("--model_discrepancy_path")
 @click.option("--lut_config_file")
 @click.option("--multiple_restarts", is_flag=True, default=False)
@@ -895,6 +1024,11 @@ def apply_oe(
 @click.option("--interpolate_inplace", is_flag=True, default=False)
 @click.option("--skyview_factor", type=str, default=None)
 @click.option("-r", "--resources", is_flag=True, default=False)
+@click.option("--retrieve_co2", is_flag=True, default=False)
+@click.option("--use_background_rfl", is_flag=True, default=False)
+@click.option("--eof_path", default=None)
+@click.option("--terrain_style", default="dem", type=click.Choice(["dem", "flat"]))
+@click.option("--per_pixel_heuristic_prior", is_flag=True, default=False)
 @click.option(
     "--debug-args",
     help="Prints the arguments list without executing the command",
@@ -923,6 +1057,8 @@ def cli(debug_args, profile, **kwargs):
 
     print("Done")
 
+
+cli.__doc_source__ = apply_oe
 
 if __name__ == "__main__":
     raise NotImplementedError(

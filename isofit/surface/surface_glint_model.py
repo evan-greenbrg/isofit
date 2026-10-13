@@ -20,9 +20,28 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy.linalg import block_diag
 
-from isofit.core.common import eps
+from isofit.core.common import eps, resample_spectrum, svd_inv_sqrt
+from isofit.data import env
+from isofit.surface.surface import DefaultState
 from isofit.surface.surface_multicomp import MultiComponentSurface
+
+DefaultSkyGlintPrior = DefaultState(
+    bounds=[0.0, 10.0],
+    scale=1.0,
+    prior_mean=1 / np.pi,
+    prior_sigma=100.0,
+    init=1 / np.pi,
+)
+
+DefaultSunGlintPrior = DefaultState(
+    bounds=[0.0, 10.0],
+    scale=1.0,
+    prior_mean=0.02,
+    prior_sigma=100.0,
+    init=4.0,
+)
 
 
 class GlintModelSurface(MultiComponentSurface):
@@ -39,42 +58,85 @@ class GlintModelSurface(MultiComponentSurface):
         self.glint_ind = len(self.statevec_names) - 2
         self.sky_glint_ind = self.glint_ind
         self.sun_glint_ind = self.glint_ind + 1
-
-        self.scale.extend([1.0, 1.0])
-
-        # Numbers from Marcel Koenig; used for prior mean
-        self.init.extend([1 / np.pi, 0.02])
-
-        # Special glint bounds
-        rmin, rmax = -0.05, 2.0
-        self.bounds = [[rmin, rmax] for w in self.wl]
-        # Gege (2021), WASI user manual
-        self.bounds.extend([[0, 10], [0, 10]])
-
         self.n_state = self.n_state + 2
-
-        # Useful indexes to track
-        self.glint_ind = len(self.statevec_names) - 2
-        self.sky_glint_ind = self.glint_ind
-        self.sun_glint_ind = self.glint_ind + 1
-
         self.idx_surface = np.arange(len(self.statevec_names))
 
-        # Change this if you don't want to analytical solve for all the full statevector elements.
+        # TODO Remove or update ability to smooth on any statevector idx
         self.analytical_iv_idx = np.arange(len(self.statevec_names))
 
-        self.sun_glint_sigma = (
-            config.sun_glint_prior_sigma * np.array(self.scale[self.sun_glint_ind])
-        ) ** 2
-        self.sky_glint_sigma = (
-            config.sky_glint_prior_sigma * np.array(self.scale[self.sky_glint_ind])
-        ) ** 2
+        # Old syntax (setting optimizaion and prior directly from config:
+        # self.sun_glint_sigma = (
+        #     config.sun_glint_prior_sigma
+        #     * np.array(self.scale[self.sun_glint_ind])
+        # ) ** 2
+
+        # New syntax pulling from populated config object
+        self.init.extend(
+            [
+                config.statevector.SKY_GLINT.get("init"),
+                config.statevector.SUN_GLINT.get("init"),
+            ]
+        )
+
+        self.scale.extend(
+            [
+                config.statevector.SKY_GLINT.get("scale"),
+                config.statevector.SUN_GLINT.get("scale"),
+            ]
+        )
+
+        self.bounds.extend(
+            [
+                config.statevector.SKY_GLINT.get("bounds"),
+                config.statevector.SUN_GLINT.get("bounds"),
+            ]
+        )
+
+        self.sky_glint_mean = config.statevector.SKY_GLINT.get("prior_mean")
+        self.sky_glint_sigma = (config.statevector.SKY_GLINT.get("prior_sigma")) ** 2
+
+        self.sun_glint_mean = config.statevector.SUN_GLINT.get("prior_mean")
+        self.sun_glint_sigma = (config.statevector.SUN_GLINT.get("prior_sigma")) ** 2
+
+        # Compute and and cache normalized Sa inversions for glint case
+        Cov = np.array([[self.sky_glint_sigma, 0], [0, self.sun_glint_sigma]])
+        self.Sa_inv_glint, self.Sa_inv_sqrt_glint = svd_inv_sqrt(
+            Cov / np.mean(np.diag(Cov))
+        )
+        # Check for fwhm, if not in surface -> use instrument
+        if not len(self.fwhm):
+            q = np.loadtxt(full_config.forward_model.instrument.wavelength_file)
+
+            # Assume that fwhm is the second dim, and that wl file has multi-dim
+            assert q.shape[1] > 1
+
+            fwhm = q[:, 1]
+            if q[0, 0] < 100:
+                fwhm = units.micron_to_nm(fwhm)
+            self.fwhm = fwhm
+
+        # Refractive index file
+        # [:, 0] - wavelength (nm)
+        # [:, 2] - refractive index
+        real_ref_idx = np.loadtxt(config.refractive_index_path)
+        self.real_ref_idx = resample_spectrum(
+            real_ref_idx[:, 1], real_ref_idx[:, 0], self.wl, self.fwhm
+        )
+
+    def update_heuristic_prior_means(self, x_surface, geom):
+        """Update the sun glint prior to match initial guess (x_surface"""
+        mu = MultiComponentSurface.update_heuristic_prior_means(self, x_surface, geom)
+        mu[self.sky_glint_ind] = self.sky_glint_mean
+        mu[self.sun_glint_ind] = x_surface[self.sun_glint_ind]
+
+        return mu
 
     def xa(self, x_surface, geom):
         """Mean of prior distribution, calculated at state x."""
-
         mu = MultiComponentSurface.xa(self, x_surface, geom)
-        mu[self.glint_ind :] = self.init[self.glint_ind :]
+        mu[self.sky_glint_ind] = self.sky_glint_mean
+        mu[self.sun_glint_ind] = self.sun_glint_mean
+
         return mu
 
     def Sa(self, x_surface, geom):
@@ -82,10 +144,19 @@ class GlintModelSurface(MultiComponentSurface):
         the covariance in a normalized space (normalizing by z) and then un-
         normalize the result for the calling function."""
 
-        Cov = MultiComponentSurface.Sa(self, x_surface, geom)
-        Cov[self.sun_glint_ind, self.sun_glint_ind] = self.sun_glint_sigma
-        Cov[self.sky_glint_ind, self.sky_glint_ind] = self.sky_glint_sigma
-        return Cov
+        Sa_unnormalized, Sa_inv_normalized, Sa_inv_sqrt_normalized = (
+            MultiComponentSurface.Sa(self, x_surface, geom)
+        )
+        Sa_unnormalized[self.sun_glint_ind, self.sun_glint_ind] = self.sun_glint_sigma
+        Sa_unnormalized[self.sky_glint_ind, self.sky_glint_ind] = self.sky_glint_sigma
+
+        # Append normalized Sa inv and sqrt from glint model
+        Sa_inv_normalized = block_diag(Sa_inv_normalized, self.Sa_inv_glint)
+        Sa_inv_sqrt_normalized = block_diag(
+            Sa_inv_sqrt_normalized, self.Sa_inv_sqrt_glint
+        )
+
+        return Sa_unnormalized, Sa_inv_normalized, Sa_inv_sqrt_normalized
 
     def fit_params(self, rfl_meas, geom, *args):
         """Given a reflectance estimate and one or more emissive parameters,
@@ -102,12 +173,8 @@ class GlintModelSurface(MultiComponentSurface):
         blue_band_1 = np.argmin(np.abs(450 - self.wl))
         blue_band_2 = np.argmin(np.abs(500 - self.wl))
 
-        if np.max(self.wl) >= 2300:
-            glint_band_1 = np.argmin(np.abs(2200 - self.wl))
-            glint_band_2 = np.argmin(np.abs(2300 - self.wl))
-        else:
-            glint_band_1 = np.argmin(np.abs(1000 - self.wl))
-            glint_band_2 = np.argmin(np.abs(1020 - self.wl))
+        glint_band_1 = np.argmin(np.abs(1000 - self.wl))
+        glint_band_2 = np.argmin(np.abs(1020 - self.wl))
 
         glint_est = np.min(
             [
@@ -116,10 +183,10 @@ class GlintModelSurface(MultiComponentSurface):
             ]
         )
 
-        # hard-coded glint bounds from experience #TODO - get from config
+        # glint_est is calc. in RFL-space. Makes sense that rfl < 1.0
         bounds_glint_est = [
             0,
-            1.0,
+            5.0,
         ]
         glint_est = max(
             bounds_glint_est[0] + eps,
@@ -131,10 +198,17 @@ class GlintModelSurface(MultiComponentSurface):
         # Get estimate for g_dd and g_dsf parameters
         # Set sky glint to a static number; use prior mean.
         g_dsf_est = self.init[self.sky_glint_ind]
-        g_dd_est = glint_est / self.fresnel_rf(geom.observer_zenith)
+
+        # Reference wavelength
+        ref_wl = 1050  # Choices 1050 nm, 1640 nm
+        g_dd_est = (
+            glint_est
+            / self.fresnel_rf(geom.observer_zenith)[np.argmin(np.abs(self.wl - ref_wl))]
+        )
 
         # Updating self.init will set the prior mean (xa) to this value
         self.init[self.sun_glint_ind] = g_dd_est
+        geom.sun_glint_init = g_dd_est
 
         # SKY_GLINT g_dsf
         x[self.sky_glint_ind] = g_dsf_est
@@ -218,10 +292,9 @@ class GlintModelSurface(MultiComponentSurface):
 
         return drfl
 
-    def drdn_dglint(self, L_tot, L_down_dir, s_alb, rho_dif_dir):
+    def drdn_dglint(self, L_tot, drdn_dgdd, s_alb, rho_dif_dir):
         """Derivative of radiance with respect to
         the direct and diffuse glint terms"""
-        drdn_dgdd = L_down_dir
         drdn_dgdsf = (L_tot / ((1.0 - (s_alb * rho_dif_dir)) ** 2)) - drdn_dgdd
 
         return drdn_dgdd, drdn_dgdsf
@@ -234,7 +307,10 @@ class GlintModelSurface(MultiComponentSurface):
         s_alb,
         t_total_up,
         L_tot,
-        L_down_dir,
+        L_dir_dir=None,
+        L_dir_dif=None,
+        L_dif_dir=None,
+        L_dif_dif=None,
     ):
         """Derivative of radiance with respect to
         full surface vector"""
@@ -242,13 +318,26 @@ class GlintModelSurface(MultiComponentSurface):
         # Dimensions should be (len(RT.wl), len(x_surface))
         # which is correctly handled by the instrument resampling
         drdn_dsurface = np.zeros(drfl_dsurface.shape)
-        drdn_drfl = self.drdn_drfl(L_tot, s_alb, rho_dif_dir)
+        drdn_drfl = self.drdn_drfl(
+            L_tot,
+            s_alb,
+            rho_dif_dir,
+            L_dir_dir=L_dir_dir,
+            L_dir_dif=L_dir_dif,
+            L_dif_dir=L_dif_dir,
+            L_dif_dif=L_dif_dif,
+        )
         drdn_dsurface[:, : self.n_wl] = np.multiply(
             drdn_drfl[:, np.newaxis], drfl_dsurface[:, : self.n_wl]
         )
 
         # Glint derivatives
-        drdn_dgdd, drdn_dgdsf = self.drdn_dglint(L_tot, L_down_dir, s_alb, rho_dif_dir)
+        drdn_dgdd, drdn_dgdsf = self.drdn_dglint(
+            L_tot=L_tot,
+            drdn_dgdd=(L_dir_dir + L_dir_dif),
+            s_alb=s_alb,
+            rho_dif_dir=rho_dif_dir,
+        )
 
         # Store the glint derivatives as last two rows in drdn_drfl
         drdn_dsurface[:, self.sun_glint_ind] = (
@@ -265,11 +354,9 @@ class GlintModelSurface(MultiComponentSurface):
 
     def analytical_model(
         self,
-        background,
-        L_down_dir,
-        L_down_dif,
         L_tot,
         geom,
+        s_alb=None,
         L_dir_dir=None,
         L_dir_dif=None,
         L_dif_dir=None,
@@ -289,11 +376,9 @@ class GlintModelSurface(MultiComponentSurface):
         # gam (sun glint portion)
         # ep (sky glint portion)
         H = super().analytical_model(
-            background,
-            L_down_dir,
-            L_down_dif,
             L_tot,
             geom,
+            s_alb,
             L_dir_dir,
             L_dir_dif,
             L_dif_dir,
@@ -304,16 +389,14 @@ class GlintModelSurface(MultiComponentSurface):
         # It must match the alphabeitcal order of the glint terms
 
         # Diffuse portion
-        ep = (
-            (L_dif_dir + L_dif_dif) + ((L_tot * background) / (1 - background))
-        ) * rho_ls
+        ep = L_dif_dir * rho_ls
         # If you ignore multi-scattering
         # ep = (L_dif_dir + L_dif_dif) * rho_ls
         ep = np.reshape(ep, (len(ep), 1))
         H = np.append(H, ep, axis=1)
 
         # Direct portion
-        gam = (L_dir_dir + L_dir_dif) * rho_ls
+        gam = L_dir_dir * rho_ls
         gam = np.reshape(gam, (len(gam), 1))
         H = np.append(H, gam, axis=1)
 
@@ -329,17 +412,22 @@ class GlintModelSurface(MultiComponentSurface):
             x_surface[self.sky_glint_ind],
         )
 
-    @staticmethod
-    def fresnel_rf(vza):
+    def fresnel_rf(self, vza):
         """Calculates reflectance factor of sky radiance based on the
         Fresnel equation for unpolarized light as a function of view zenith angle (vza).
+
+        There is some discussion to whether the vza or sza is the appropriate angle to use here.
+        We follow Gege WASI-2D (2014) implementation. Following Gege's suggestion: when working
+        within radiance units, view zenith is the relevant angle. Gao and Li (2021) are working
+        in irradiance units, where their implementation is integrating across observation
+        angles, and the sza is the relevant angle for averaged reflectances.
         """
         if vza > 0.0:
             n_w = 1.33  # refractive index of water
             theta = np.deg2rad(vza)
 
             # calculate angle of refraction using Snell′s law
-            theta_i = np.arcsin(np.sin(theta) / n_w)
+            theta_i = np.arcsin(np.sin(theta) / self.real_ref_idx)
 
             # reflectance factor of sky radiance based on the Fresnel equation for unpolarized light
             rho_ls = 0.5 * np.abs(
