@@ -87,6 +87,7 @@ from .kernelflows import KernelFlowsConfig
 from .libradtran import LibRadTranConfig
 from .modtran import ModtranConfig
 from .prebuilt import PrebuiltConfig
+from .rtsos import RtsosConfig
 from .sixs import SixSConfig
 from .srtmnet import sRTMnetConfig
 
@@ -99,6 +100,7 @@ Engines = Annotated[
         Annotated[PrebuiltConfig, Tag("prebuilt")],
         Annotated[SixSConfig, Tag("sixs")],
         Annotated[sRTMnetConfig, Tag("srtmnet")],
+        Annotated[RtsosConfig, Tag("rtsos")],
     ],
     Discriminator(selectByName),
 ]

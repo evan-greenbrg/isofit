@@ -234,3 +234,40 @@ kernelflows:
         name: kernelflows
         emulator_file: null
         template_file: null
+
+rtsos:
+  ^^: default
+  forward_model:
+    atmosphere:
+      engine:
+        name: rtsos
+        base_dir: ${env.rtsos}
+        data_dir: ${env.rtsos}/aux_files
+        grid:
+          start_nm: 350.0
+          end_nm: 2300.0
+          n: 28
+          spacing: log
+          refine: null
+        gas_mode: external
+        gas_providers:
+          - name: rtsos
+            path: ${env.rtsos}/aux_files/Gas_Absorption_Coefficients
+            start_nm: 396.0
+            end_nm: 2300.0
+            gases: [H2O, CO2, CH4, O2, O3, NO2, O2O2]
+        gas_bin_nm: null
+        aerosol_model: -1
+        fine_mode_fraction: 0.5
+        relative_humidity: 0.8
+        aerosol_scale_height_km: 2.0
+        template_file: null
+        sensor_altitude_km: null
+        albedo_alpha: 0.2
+        numerics:
+          ncol: 40
+          nquad_a: 48
+          nquad_o: 48
+          maxlord: 48
+          maxmord: 30
+        keep_raw: false

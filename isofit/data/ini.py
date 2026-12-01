@@ -61,6 +61,9 @@ class Ini:
         "srtmnet-file": "",
         "srtmnet-aux": "",
         "libradtran-version": "",
+        "rtsos-aux-files": "",
+        "rtsos-rao-dg-exe": "",
+        "rtsos-gsfc-ac-exe": "",
     }
 
     def __init__(self) -> None:

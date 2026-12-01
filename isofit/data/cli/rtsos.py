@@ -12,13 +12,7 @@ from pathlib import Path
 import click
 
 from isofit.data import env, shared
-from isofit.data.download import (
-    download_file,
-    isUpToDateGithub,
-    prepare_output,
-    pullFromRepo,
-    untar,
-)
+from isofit.data.download import download_file, prepare_output, pullFromRepo, untar
 
 ESSENTIAL = False
 CMD = "rtsos"
@@ -26,6 +20,36 @@ AUX_URL = "https://zenodo.org/records/17410093/files/RTSOS_data_v1.0_20251022.ta
 
 
 Logger = logging.getLogger(__name__)
+
+
+def get_exe(path: str = None, version: bool = False) -> str:
+    """
+    Retrieves the rtsos executable paths
+
+    Parameters
+    ----------
+    path : str, default=None
+        rtsos directory path. If None, defaults to the ini sixs path
+
+    Returns
+    -------
+    list(pathlib.Path | str)
+        Either the rtsos executable as a pathlib object or the string rtsos version
+    """
+    if path is None:
+        path = env.rtsos
+
+    path = Path(path)
+
+    exes = []
+    exe_root = path / "build" / "bin"
+    for exe in ["rtsos_rao_dg", "rtsos_GSFC_AC_LUT"]:
+        exe_path = exe_root / exe
+        assert exe_path.is_file(), f"Could not find {exe} executable"
+
+        exes.append(str(exe_path))
+
+    return exes
 
 
 def precheck():
@@ -48,6 +72,25 @@ def precheck():
     )
     if proc.returncode != 0:
         missing.append("gfortran")
+
+    # Check HDF5
+    proc = subprocess.run(
+        "h5dump --version",
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    if proc.returncode != 0:
+        missing.append("hdf5")
+
+    proc = subprocess.run(
+        "h5fc -showconfig",
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    if proc.returncode != 0:
+        missing.append("hdf5 fortran wrapper")
 
     # Check cmake
     proc = subprocess.run(
@@ -88,54 +131,49 @@ def precheck():
 
 def make(directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE, debug=False):
     """
-    Builds a 6S directory via make
+    Builds rtsos via cmake
 
     Parameters
     ----------
     directory : str
-        6S directory to build
+        rtsos directory to build
 
     Notes
     -----
-    If on MacOS, executing the `make` command may fail if the user hasn't agreed to the
-    Xcode and Apple SDKs license yet. In these cases, it may be required to run the
-    following command in order to compile the program:
-    $ sudo xcodebuild -license
+    TODO: OS-specific cmake paticulars need to be worked out.
+    This currently only works on MacOS for now with correctly installed cmake and hdf5.
     """
-    # Update the makefile with recommended flags
-    file = Path(directory) / "Makefile"
-    patch_makefile(file)
 
-    make = "make"
-    if platform.system() == "Windows":
-        make = "mingw32-make.exe"
-        proc = subprocess.run(f"{make} --help", shell=True, stdout=subprocess.PIPE)
-        if proc.returncode != 0:
-            print(
-                "MinGW64 (mingw) not found. On Windows install helpers via: isofit download windows --mingw"
-            )
-
-    kwargs = dict(
-        shell=True,
-        check=True,
-        stdout=stdout,
-        stderr=stderr,
-        cwd=directory,
-    )
+    def debug_call(call):
+        if call.stdout:
+            print(f"stdout " + "-" * 32 + f"\n{call.stdout.decode()}")
+        if call.stderr:
+            print(f"stderr " + "-" * 32 + f"\n{call.stderr.decode()}")
 
     try:
-        # Clean *.o files
-        call = subprocess.run(f"{make} clean", **kwargs)
-
-        # Build sixs
-        call = subprocess.run(f"{make} -j {os.cpu_count()}", **kwargs)
+        # Build the build directory
+        kwargs = dict(
+            shell=True,
+            check=True,
+            stdout=stdout,
+            stderr=stderr,
+            cwd=directory,
+        )
+        cmake_call = subprocess.run("cmake -B build", **kwargs)
         if debug:
-            if call.stdout:
-                print(f"stdout " + "-" * 32 + f"\n{call.stdout.decode()}")
-            if call.stderr:
-                print(f"stderr " + "-" * 32 + f"\n{call.stderr.decode()}")
+            debug_call(cmake_call)
+
+        # Make the executables
+        kwargs["cwd"] = str(Path(directory) / "build")
+        build_call = subprocess.run("cmake --build .", **kwargs)
+        if debug:
+            debug_call(build_call)
+        install_call = subprocess.run("cmake --install . --prefix .", **kwargs)
+        if debug:
+            debug_call(install_call)
+
     except subprocess.CalledProcessError as e:
-        print(f"Building 6S via make failed, exit code: {e.returncode}")
+        print(f"Building rtsos failed, exit code: {e.returncode}")
         print(e.stderr)
 
 
@@ -156,7 +194,7 @@ def download(path=None, tag="latest", overwrite=False, debug_make=False, **_):
     """
     if not precheck():
         print(
-            "Skipping downloading 6S. Once above errors are corrected, retry via `isofit download sixs`"
+            "Skipping downloading rtsos. Once above errors are corrected, retry via `isofit download rtsos`"
         )
         return
 
@@ -167,13 +205,137 @@ def download(path=None, tag="latest", overwrite=False, debug_make=False, **_):
         return
 
     avail = pullFromRepo("aoog-umbc", "rtsos", tag, output, overwrite=overwrite)
-    aux_path = untar(download_file(AUX_URL, str(output / "aux_data.tar.gz")), "aux")
 
-    # Move files from subdir to base dir for backwards compatibility
-    # for path in (avail / "rtsos").iterdir():
-    #     shutil.move(path, avail / path.name)
+    # TODO: Make the aux download optional contingent on flag or other
+    aux_file_dir = output / "aux_files"
+    env.changeKey("rtsos-aux-files", str(aux_file_dir))
+
+    # For now just check if dir exists
+    if not aux_file_dir.is_dir():
+        aux_path = untar(
+            download_file(AUX_URL, str(output / "aux_data.tar.gz")), str(aux_file_dir)
+        )
 
     print("Building via make")
-    # make(avail, debug=debug_make)
+    make(str(avail), debug=debug_make)
 
+    env.changeKey("rtsos-rao-dg-exe", str(avail / "build" / "bin" / "rtsos_rao_dg"))
+
+    env.changeKey(
+        "rtsos-gsfc-ac-exe", str(avail / "build" / "bin" / "rtsos_GSFC_AC_LUT")
+    )
+    env.save(diff_only=True)
     print(f"Done, now available at: {avail}")
+
+
+def update(check=False, **kwargs):
+    """
+    Checks for an update and executes a new download if it is needed
+
+    Parameters
+    ----------
+    check : bool, default=False
+        Just check if an update is available, do not download
+    **kwargs : dict
+        Additional key-word arguments to pass to download()
+    """
+    debug = kwargs.get("debug", print)
+    if not validate(**kwargs):
+        if not check:
+            kwargs["overwrite"] = True
+            debug("Executing update")
+            download(**kwargs)
+        else:
+            debug(f"Please download the latest via `isofit download {CMD}`")
+
+
+def validate(path=None, checkForUpdate=True, debug=print, error=print, **_):
+    """
+    Validates a rtsos installation
+
+    Parameters
+    ----------
+    path : str, default=None
+        Path to verify. If None, defaults to the ini path
+    checkForUpdate : bool, default=True
+        Checks for updates if the path is valid
+    debug : function, default=print
+        Print function to use for debug messages, eg. logging.debug
+    error : function, default=print
+        Print function to use for error messages, eg. logging.error
+    **_ : dict
+        Ignores unused params that may be used by other validate functions. This is to
+        maintain compatibility with env.validate
+
+    Returns
+    -------
+    bool
+        True if valid, False otherwise
+    """
+    if path is None:
+        path = env.rtsos
+
+    debug(f"Verifying path for rtsos: {path}")
+
+    path = Path(path)
+
+    if not path.exists():
+        error("[x] rtsos path does not exist")
+        return False
+
+    try:
+        exe = get_exe(path)
+    except FileNotFoundError:
+        error("[x] Executables for monochromatic and LUT mode are missing.")
+        return False
+
+    debug("[OK] Path is valid")
+
+    # Update ini if need be
+    if not env.rtsos_aux_files:
+        env.changeKey("rtsos-aux-files", str(Path(env.rtsos) / "aux_files"))
+
+    if not env.rtsos_rao_dg_exe:
+        env.changeKey(
+            "rtsos-rao-dg-exe", str(Path(env.rtsos) / "build" / "bin" / "rtsos_rao_dg")
+        )
+
+    if not env.rtsos_gsfc_ac_exe:
+        env.changeKey(
+            "rtsos-gsfc-ac-exe",
+            str(Path(env.rtsos) / "build" / "bin" / "rtsos_GSFC_AC_LUT"),
+        )
+    env.save(diff_only=True)
+    return True
+
+
+@shared.download.command(name=CMD)
+@shared.path(help="Root directory to download rtsos to, ie. [path]/rtsos")
+@shared.tag
+@shared.overwrite
+@shared.check
+def download_cli(**kwargs):
+    """\
+    Downloads rtsos from https://github.com/aoog-umbc/rtsos/tree/main
+
+    \b
+    Run `isofit download paths` to see default path locations.
+    There are two ways to specify output directory:
+        - `isofit --path rtsos /path/rtsos download rtsos`: Override the ini file. This will save the provided path for future reference.
+        - `isofit download rtsos --path /path/rtsos`: Temporarily set the output location. This will not be saved in the ini and may need to be manually set.
+    It is recommended to use the first style so the download path is remembered in the future.
+    """
+    if kwargs.get("overwrite"):
+        download(**kwargs)
+    else:
+        update(**kwargs)
+
+
+@shared.validate.command(name=CMD)
+@shared.path(help="Root directory to download rtsos to, ie. [path]/rtsos")
+@shared.tag
+def validate_cli(**kwargs):
+    """\
+    Validates the installation of sRTMnet as well as checks for updates
+    """
+    validate(**kwargs)
