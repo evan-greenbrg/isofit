@@ -53,6 +53,7 @@ class Ini:
         "plots",
         "libradtran",
         "windows",
+        "rtsos",
     ]
 
     # Additional keys with default values
