@@ -258,6 +258,7 @@ rtsos:
             gases: [H2O, CO2, CH4, O2, O3, NO2, O2O2]
         gas_bin_nm: null
         aerosol_model: -1
+        mie_table_file: null
         fine_mode_fraction: 0.5
         relative_humidity: 0.8
         aerosol_scale_height_km: 2.0

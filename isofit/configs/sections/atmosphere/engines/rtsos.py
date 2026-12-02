@@ -262,6 +262,14 @@ class RtsosConfig(SectionModel):
         examples=[0.2],
     )
 
+    mie_table_file: Optional[FilePath] = Field(
+        description=(
+            "rtsos mie table generated via ISOFIT. "
+            "This can be prebuilt and passed into the RT build"
+        ),
+        examples=[None, "mie/model-1_fmf0.50_rh0.80/mie_table.h5"],
+    )
+
     template_file: Optional[FilePath] = Field(
         description=(
             "MODTRAN template file providing the scene geometry (solar zenith, "

@@ -46,18 +46,6 @@ from isofit.luts.writer import Writer
 Logger = logging.getLogger(__name__)
 
 
-def run_mie_part(runner: Callable, exe: Path, inp: Path) -> Path:
-    """
-    One rtsos_GSFC_AC_LUT Mie-table run (one wavelength group), in the folder
-    holding its input file. Returns that folder.
-    """
-    runner(exe, [inp.name], inp.parent)
-    return inp.parent
-
-
-mieTableRun = ray.remote(num_cpus=1)(run_mie_part)
-
-
 @dataclass(frozen=True)
 class MieTable:
     """
@@ -137,6 +125,13 @@ class MieTable:
             phmx_c=cat("phmx_c"),
         )
 
+    def contains(self, wl_nm: np.ndarray) -> np.ndarray:
+        """Boolean mask: which of ``wl_nm`` are in the table (rtol 1e-5)."""
+        wl_nm = np.atleast_1d(np.asarray(wl_nm, dtype=float))
+        return np.isclose(wl_nm[:, None], self.wl_nm[None, :], rtol=1e-5, atol=0.0).any(
+            axis=1
+        )
+
     def select(self, wl_nm: np.ndarray) -> MieTable:
         """Subset to the given wavelengths (must be present in the table)."""
         idx = np.array([np.argmin(np.abs(self.wl_nm - w)) for w in wl_nm])
@@ -197,7 +192,17 @@ class RtsosRT(BaseAtmosphere, Writer):
     aot_ref_tol = 1e-3
 
     # Atmosphere profile read from <rtsos gas tables>/atmmod/
-    profile_file = "afglus.dat"
+    profile_files = {
+        "ATM_TROPICAL": "afglt.dat",
+        "ATM_MIDLAT_SUMMER": "afglms.dat",
+        "ATM_MIDLAT_WINTER": "afglmw.dat",
+        "ATM_SUBARC_SUMMER": "afglss.dat",
+        "ATM_SUBARC_WINTER": "afglsw.dat",
+        "ATM_US_STANDARD_1976": "afglus.dat",
+    }
+
+    # RTSOS always reads this CH4 profile alongside the selected one
+    ch4_profile_file = "afglus_ch4_vmr.dat"
 
     # Maximum length of the profile path
     max_profile_path = 180
@@ -235,6 +240,19 @@ class RtsosRT(BaseAtmosphere, Writer):
     # Combined Mie table in each aerosol folder under sim_path/mie/
     mie_table_file = "mie_table.h5"
 
+    # Detector altitudes closer than this to a profile level reuse that level
+    level_tol_km = 1e-6
+
+    # Rayleigh scattering constants (Bodhaine et al. 1999)
+    # CO2 in the refractive index and molar mass of air
+    rayleigh_co2_ppm = 420.0
+    # latitude for gravity
+    rayleigh_latitude_deg = 45.0
+    # mol-1
+    avogadro = 6.02214076e23
+    # molecules cm-3 at 288.15 K, 1013.25 hPa
+    air_density_ref = 2.546899e19
+
     def __init__(self, full_config, **kwargs):
         self.config = full_config.forward_model.atmosphere
         self.engine_config = full_config.forward_model.atmosphere.engine
@@ -249,7 +267,6 @@ class RtsosRT(BaseAtmosphere, Writer):
         self.rt_wl = self.log_grid(grid.start_nm, grid.end_nm, grid.n)
 
         # RTSOS data locations
-        self.aux_dir = Path(self.engine_config.data_dir)
         self.gas_dir = Path(
             next(p.path for p in self.engine_config.gas_providers if p.name == "rtsos")
         )
@@ -266,29 +283,48 @@ class RtsosRT(BaseAtmosphere, Writer):
     def preSim(self):
         """
         One-time setup before the parallel simulations.
-
-        1. Working directories under ``sim_path``.
-        2. Aerosol optics on the RT grid: Mie table from ``rtsos_GSFC_AC_LUT``
-           (built once, reused if present), combined to bulk optics.
-        3. Atmosphere profile (AFGL file from the RTSOS gas tables).
-        4. Solar irradiance at the sensor bands, at the LUT's day of year.
-
-        Layers and Rayleigh optics (step 3) and gas tables (step 7) are added
-        here in later steps.
-
-        Returns
-        -------
-        dict
-            ``solar_irr``, written to the LUT by the Writer.
         """
 
         # Parse template file
         self.template = json_load_ascii(self.config.engine.template_file)["MODTRAN"]
         self.modtran_geom = self.template[0]["MODTRANINPUT"]["GEOMETRY"]
+        self.modtran_atmos = self.template[0]["MODTRANINPUT"]["ATMOSPHERE"]["M1"]
 
-        # TODO:
-        # (optional) Hook up modtran atmosphere to rtsos atmosphere parser
-        # Decide how I want to handle the modtran template file in general
+        # Set atmosphere profile
+        # Atmosphere profile for the template's MODTRAN atmosphere (M1)
+        atm = self.modtran_atmos.strip().upper()
+        if atm not in self.profile_files:
+            raise ValueError(
+                f"No RTSOS profile for MODTRAN atmosphere {self.atmosphere_type!r}; "
+                f"supported: {', '.join(self.profile_files)}"
+            )
+        self.profile_file = self.profile_files[atm]
+
+        # RTSOS reads <gas_dir>/atmmod/<file> into 180 characters, for the
+        # selected profile and the CH4 profile
+        atmmod = self.gas_dir / "atmmod"
+        longest = max(
+            (f"{atmmod}/{name}" for name in (self.profile_file, self.ch4_profile_file)),
+            key=len,
+        )
+        if len(longest) > self.max_profile_path:
+            raise ValueError(
+                f"RTSOS reads profile paths into {self.max_profile_path} characters; "
+                f"{longest} is too long. Use a shorter rtsos gas table path."
+            )
+
+        for name in (self.profile_file, self.ch4_profile_file):
+            if not (atmmod / name).is_file():
+                raise FileNotFoundError(
+                    f"RTSOS profile {atmmod / name} not found; "
+                    f"check the rtsos gas table path ({self.gas_dir})"
+                )
+
+        profile_path = atmmod / self.profile_file
+        # Layer boundaries: profile levels plus detector altitudes
+        self.layers = self.layer_profile(
+            str(profile_path), self.engine_config.sensor_altitude_km
+        )
 
         # Set up preSim working directories
         self.mie_dir = self.sim_path / "mie"
@@ -303,18 +339,21 @@ class RtsosRT(BaseAtmosphere, Writer):
         )
         self.aerosol = self.mie.bulk_optics()
 
-        # Set atmosphere profile
-        profile_path = self.gas_dir / "atmmod" / self.profile_file
-        longest = f"{self.gas_dir}/atmmod/afglus_ch4_vmr.dat"
-        if len(longest) > self.max_profile_path:
-            raise ValueError(
-                f"RTSOS reads the profile path into {self.max_profile_path} characters; "
-                f"{profile_path} is too long. Use a shorter rtsos gas table path."
-            )
+        # Rayleigh optics on the RT grid; phase matrix on the Mie angles
+        self.rayleigh_tau = self.rayleigh_layer_tau(
+            self.layers, self.rt_wl, self.rayleigh_co2_ppm, self.rayleigh_latitude_deg
+        )
+        self.rayleigh_depol = self.rayleigh_depolarization(
+            self.rayleigh_king_factor(self.rt_wl, self.rayleigh_co2_ppm)
+        )
+        self.rayleigh_phmx = self.rayleigh_phase_matrix(
+            self.mie.scat_angle_deg, self.rayleigh_depol
+        )
 
-        data = np.loadtxt(profile_path, skiprows=2, comments="#", usecols=range(9))
-        data = data[np.argsort(data[:, 0])]
-        self.profile = AtmosphereProfile(*data.T)
+        # Aerosol vertical distribution: fraction of the column AOD per layer
+        self.aerosol_fraction = self.aerosol_layer_fraction(
+            self.layers.z_km, self.engine_config.aerosol_scale_height_km
+        )
 
         # Solar irradiance at the sensor bands (uW cm-2 nm-1) like the other
         #    engines (file in mW m-2 nm-1, divided by 10), scaled to the LUT's
@@ -427,6 +466,8 @@ class RtsosRT(BaseAtmosphere, Writer):
         write never leaves a partial table at ``path``.
         """
         tmp = path.with_name(path.name + ".tmp")
+        path.parent.mkdir(parents=True, exist_ok=True)
+
         with h5py.File(tmp, "w") as f:
             f["WV"] = mie.wl_nm / 1000.0
             f["SCAT_ANG"] = mie.scat_angle_deg
@@ -550,38 +591,43 @@ class RtsosRT(BaseAtmosphere, Writer):
         rh: float,
     ) -> MieTable:
         """
-        Aerosol optics on the RT grid from rtsos_GSFC_AC_LUT (MIE_TABLE_CAL=1).
+        Use rtsos_GSFC_AC_LUT to build the mie table and aerosol optical properties.
 
         The table covers ``rt_wl`` plus the AOD reference wavelength, so the
         normalization (total-column extinction = 1 at ``aot_ref_um``, ISOFIT's
         AOT550 definition) can be checked.
 
-        RTSOS is serial, so the wavelengths are split round-robin into up to
-        ``n_cores`` groups (short, expensive wavelengths spread evenly), one
-        RTSOS run per group in its own ``part<i>/`` folder, run as Ray tasks.
-        The parts are merged into ``mie_table.h5`` and deleted; that table is
-        reused while it covers exactly the needed wavelengths.
+        The table is computed in parallel and stitched together. If a run stops
+        mid-execution, the parts can be picked up and completed. Partial tables
+        will be deleted after stitching and completion.
+
+        TODO: Check the behavior of passing in a prebuilt mie_table.h5
 
         TODO: Depending on the aerosol model, fine and coarse fractions cannot
         be cleanly separated; the workaround here needs to be checked.
         """
         ref_nm = units.micron_to_nm(self.aot_ref_um)
         mie_wl = np.unique(np.append(self.rt_wl, ref_nm))
+
         model_dir = self.mie_dir / f"model{aerosol_model}_fmf{fmf:.2f}_rh{rh:.2f}"
-        table = model_dir / self.mie_table_file
+        table = model_dir / self.mie_table_file  # this run's table; always written here
+        source = self.engine_config.mie_table_file  # optional starting point; only read
 
-        mie = self.read_mie_table(table) if table.is_file() else None
-        if (
-            mie is None
-            or mie.wl_nm.shape != mie_wl.shape
-            or not np.allclose(mie.wl_nm, mie_wl, rtol=1e-5)
-        ):
-            # A combined table for another grid is rebuilt from parts
-            table.unlink(missing_ok=True)
+        if table.is_file():
+            mie = self.read_mie_table(table)
+        elif source:
+            Logger.info(f"Starting from Mie table {source}")
+            mie = self.read_mie_table(Path(source))
+        else:
+            mie = None
+        missing = mie_wl if mie is None else mie_wl[~mie.contains(mie_wl)]
 
-            n_parts = max(1, min(self.n_cores, mie_wl.size))
+        # Only run for wavelengths the table doesn't have
+        if missing.size:
+            # Used cores can't be larger than number of wavelengths
+            n_parts = max(1, min(self.n_cores, missing.size))
             planned = {
-                model_dir / f"part{i:02d}": mie_wl[i::n_parts] for i in range(n_parts)
+                model_dir / f"part{i:02d}": missing[i::n_parts] for i in range(n_parts)
             }
 
             # Parts from a run with more cores
@@ -600,17 +646,17 @@ class RtsosRT(BaseAtmosphere, Writer):
                     )
 
             Logger.info(
-                f"Building Mie table for {mie_wl.size} wavelengths: "
-                f"{len(inputs)} of {n_parts} parallel runs to do"
+                f"Building Mie table for {missing.size} of {mie_wl.size} "
+                f"wavelengths on {n_parts} cores"
             )
             if inputs:
                 runner = ray.put(self.run_rtsos)
-                exe = env["rtsos-gsfc-ac-exe"]
-                jobs = [mieTableRun.remote(runner, exe, inp) for inp in inputs]
-                ray.get(jobs)  # re-raises a failed run's error
+                exe = Path(env["rtsos-gsfc-ac-exe"])
+                jobs = [run_mie_part.remote(runner, exe, inp) for inp in inputs]
+                ray.get(jobs)
 
             parts = list(planned)
-            tables = []
+            tables = [] if mie is None else [mie]
             for part in parts:
                 found = sorted(part.glob("PHMX_*.h5"))
                 if len(found) != 1:
@@ -625,15 +671,191 @@ class RtsosRT(BaseAtmosphere, Writer):
             for part in parts:
                 shutil.rmtree(part)
             Logger.info(f"Mie table written to {table}")
+        elif not table.is_file():
+            # mie_table_file covers everything: copy it as this run's table
+            self.write_mie_table(mie, table)
+            Logger.info(f"Mie table {source} copied to {table}")
         else:
             Logger.info(f"Reusing Mie table {table}")
 
-        # AOD definition check: total-column extinction at the reference wavelength is 1
         tau_ref = mie.select([ref_nm]).bulk_optics()["tau"][0]
         if abs(tau_ref - 1.0) > self.aot_ref_tol:
-            raise RuntimeError(
-                f"Mie table AOD at {ref_nm:.0f} nm is {tau_ref:.6f}, expected 1; "
-                "aerosol optical depth would not match ISOFIT's AOT550"
-            )
+            raise RuntimeError(f"Mie table AOD at {ref_nm:.0f} nm is {tau_ref:.6f}")
 
         return mie.select(self.rt_wl)
+
+    @staticmethod
+    def layer_profile(
+        profile_path: str, detector_km: list[float] | None
+    ) -> AtmosphereProfile:
+        """
+        Profile levels that bound the RT layers: the profile's levels plus every
+        detector altitude, since RTSOS detectors must sit on layer boundaries.
+        Surface and TOA (the profile's bottom and top) are always boundaries.
+        """
+
+        # Load profile file
+        data = np.loadtxt(profile_path, skiprows=2, comments="#", usecols=range(9))
+        profile = AtmosphereProfile(*data[np.argsort(data[:, 0])].T)
+
+        z = profile.z_km
+        new = np.unique(np.asarray(detector_km or [], dtype=float))
+        if new.size and (new.min() <= z[0] or new.max() >= z[-1]):
+            raise ValueError(
+                f"Detector altitudes must lie inside the profile ({z[0]:g}, "
+                f"{z[-1]:g}) km (surface and TOA are always detectors); "
+            )
+        on_level = np.isclose(
+            new[:, None], z[None, :], rtol=0.0, atol=RtsosRT.level_tol_km
+        ).any(axis=1)
+        new = new[~on_level]
+
+        if not new.size:
+            return profile
+
+        z_all = np.sort(np.concatenate([z, new]))
+
+        # Interpolate pressure (log-linear)
+        p = np.exp(np.interp(z_all, z, np.log(profile.p_mb)))
+
+        # Interpolate temperature (linear)
+        t = np.interp(z_all, z, profile.t_k)
+
+        # Interpolate air density (log-linear)
+        n_air = np.exp(np.interp(z_all, z, np.log(profile.n_air)))
+
+        # Interpolate mixing ratios (linear)
+        gases = {
+            name: np.interp(z_all, z, getattr(profile, name) / profile.n_air) * n_air
+            for name in ("n_o3", "n_o2", "n_h2o", "n_co2", "n_no2")
+        }
+        return AtmosphereProfile(z_km=z_all, p_mb=p, t_k=t, n_air=n_air, **gases)
+
+    @staticmethod
+    def rayleigh_king_factor(wl_nm: np.ndarray, co2_ppm: float) -> np.ndarray:
+        """
+        King factor of air (Bodhaine et al. 1999): N2 and O2 from Bates (1984),
+        Ar 1.00, CO2 1.15, weighted by volume.
+        """
+        w2 = (np.asarray(wl_nm, dtype=float) / 1000.0) ** -2  # um-2
+        f_n2 = 1.034 + 3.17e-4 * w2
+        f_o2 = 1.096 + 1.385e-3 * w2 + 1.448e-4 * w2**2
+        co2 = co2_ppm * 1e-4  # percent by volume
+        return (78.084 * f_n2 + 20.946 * f_o2 + 0.934 * 1.00 + co2 * 1.15) / (
+            78.084 + 20.946 + 0.934 + co2
+        )
+
+    @staticmethod
+    def rayleigh_cross_section(wl_nm: np.ndarray, co2_ppm: float) -> np.ndarray:
+        """
+        Rayleigh scattering cross section of air per molecule (cm2), Bodhaine
+        et al. (1999): refractive index of air with 300 ppm CO2 (Peck & Reeder
+        1972), scaled to ``co2_ppm``, and the King factor.
+        """
+        wl_um = np.asarray(wl_nm, dtype=float) / 1000.0
+        s2 = wl_um**-2
+        n300 = 1.0 + 1e-8 * (
+            8060.51 + 2480990.0 / (132.274 - s2) + 17455.7 / (39.32957 - s2)
+        )
+        n = 1.0 + (n300 - 1.0) * (1.0 + 0.54 * (co2_ppm * 1e-6 - 0.0003))
+        wl_cm = wl_um * 1e-4
+        return (
+            24.0
+            * np.pi**3
+            * (n**2 - 1.0) ** 2
+            / (wl_cm**4 * RtsosRT.air_density_ref**2 * (n**2 + 2.0) ** 2)
+            * RtsosRT.rayleigh_king_factor(wl_nm, co2_ppm)
+        )
+
+    @staticmethod
+    def gravity(z_km: np.ndarray, latitude_deg: float) -> np.ndarray:
+        """
+        Gravity (cm s-2) at altitude and latitude, as in Bodhaine et al. (1999).
+        The formula takes altitude in metres.
+        """
+        c2 = np.cos(np.radians(2.0 * latitude_deg))
+        g0 = 980.6160 * (1.0 - 0.0026373 * c2 + 0.0000059 * c2**2)
+        z = np.asarray(z_km, dtype=float) * 1e3  # m
+        return (
+            g0
+            - (3.085462e-4 + 2.27e-7 * c2) * z
+            + (7.254e-11 + 1.0e-13 * c2) * z**2
+            - (1.517e-17 + 6e-20 * c2) * z**3
+        )
+
+    @staticmethod
+    def rayleigh_layer_tau(
+        layers: AtmosphereProfile,
+        wl_nm: np.ndarray,
+        co2_ppm: float,
+        latitude_deg: float,
+    ) -> np.ndarray:
+        """
+        Rayleigh optical depth per layer, shape (n_layer, n_wl), layers from the
+        surface up: cross section times the hydrostatic air column of each layer,
+        N_A dp / (m_air g), with g at the layer's mid-altitude.
+        """
+        m_air = 15.0556 * co2_ppm * 1e-6 + 28.9595  # g mol-1
+        dp = -np.diff(layers.p_mb) * 1e3  # dyn cm-2
+        z_mid = 0.5 * (layers.z_km[:-1] + layers.z_km[1:])
+        column = dp * RtsosRT.avogadro / (m_air * RtsosRT.gravity(z_mid, latitude_deg))
+        sigma = RtsosRT.rayleigh_cross_section(wl_nm, co2_ppm)
+        return column[:, None] * sigma[None, :]
+
+    @staticmethod
+    def rayleigh_depolarization(king: np.ndarray) -> np.ndarray:
+        """Depolarization factor from the King factor: 6(F - 1) / (3 + 7F)."""
+        king = np.asarray(king, dtype=float)
+        return (6.0 * king - 6.0) / (3.0 + 7.0 * king)
+
+    @staticmethod
+    def rayleigh_phase_matrix(angle_deg: np.ndarray, depol: np.ndarray) -> np.ndarray:
+        """
+        Rayleigh phase matrix with depolarization (Hansen & Travis 1974), shape
+        (n_wl, n_angle, 6) in ``phase_matrix_elements`` order. P11 averages to 1
+        over the sphere; P12 is negative (same convention as the Mie tables).
+        """
+        mu = np.cos(np.radians(angle_deg))[None, :]
+        d = np.asarray(depol, dtype=float)[:, None]
+        delta = (1.0 - d) / (1.0 + d / 2.0)
+        delta_p = (1.0 - 2.0 * d) / (1.0 - d)
+        p11 = delta * 0.75 * (1.0 + mu**2) + (1.0 - delta)
+        p22 = delta * 0.75 * (1.0 + mu**2)
+        p33 = delta * 1.5 * mu
+        p44 = delta * delta_p * 1.5 * mu
+        p12 = -delta * 0.75 * (1.0 - mu**2)
+        p34 = np.zeros_like(p11)
+        return np.stack([p11, p22, p33, p44, p12, p34], axis=-1)
+
+    @staticmethod
+    def aerosol_layer_fraction(z_km: np.ndarray, scale_height_km: float) -> np.ndarray:
+        """
+        Fraction of the column aerosol optical depth in each layer (surface up)
+        for an exponential profile with scale height H, measured from the
+        surface (the lowest boundary):
+        f_l = exp(-(z_l - z_0)/H) - exp(-(z_{l+1} - z_0)/H), normalized to sum to 1
+        so the layers add up to exactly the column AOD.
+
+        Raises
+        ------
+        ValueError
+            If the scale height is not positive.
+        """
+        if scale_height_km <= 0:
+            raise ValueError(
+                f"aerosol scale height must be > 0 km, got {scale_height_km}"
+            )
+        z = np.asarray(z_km, dtype=float)
+        e = np.exp(-(z - z[0]) / scale_height_km)
+        fraction = e[:-1] - e[1:]
+        return fraction / fraction.sum()
+
+
+@ray.remote(num_cpus=1)
+def run_mie_part(runner, exe, inp: Path) -> Path:
+    """
+    One rtsos_GSFC_AC_LUT Mie-table run (one wavelength group), in the folder
+    holding its input file. Returns that folder.
+    """
+    runner(exe, [inp.name], inp.parent)
+    return inp.parent
