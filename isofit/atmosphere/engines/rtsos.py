@@ -20,13 +20,18 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import subprocess
+import textwrap
 from dataclasses import dataclass, replace
 from os.path import abspath, exists, join
+from pathlib import Path
+from typing import Callable
 
 import h5py
 import numpy as np
 
+from isofit import ray
 from isofit.atmosphere.atmosphere import BaseAtmosphere
 from isofit.core import units
 from isofit.core.common import (
@@ -38,7 +43,19 @@ from isofit.core.common import (
 from isofit.data import env
 from isofit.luts.writer import Writer
 
-# Logger = logging.getLogger(__name__)
+Logger = logging.getLogger(__name__)
+
+
+def run_mie_part(runner: Callable, exe: Path, inp: Path) -> Path:
+    """
+    One rtsos_GSFC_AC_LUT Mie-table run (one wavelength group), in the folder
+    holding its input file. Returns that folder.
+    """
+    runner(exe, [inp.name], inp.parent)
+    return inp.parent
+
+
+mieTableRun = ray.remote(num_cpus=1)(run_mie_part)
 
 
 @dataclass(frozen=True)
@@ -78,6 +95,47 @@ class MieTable:
             "ssa": sca / (ext_f + ext_c),
             "phmx": w_f * self.phmx_f + (1.0 - w_f) * self.phmx_c,
         }
+
+    @staticmethod
+    def concat(tables: list[MieTable]) -> MieTable:
+        """
+        Merge tables computed for different wavelengths of the same aerosol,
+        sorted by wavelength.
+
+        Raises
+        ------
+        ValueError
+            If the tables differ in scattering angles or number concentrations
+            (i.e. in the AOT normalization), or share a wavelength.
+        """
+        first = tables[0]
+        for t in tables[1:]:
+            if not np.array_equal(t.scat_angle_deg, first.scat_angle_deg):
+                raise ValueError("Mie tables have different scattering angles")
+            if not np.allclose([t.n_f, t.n_c], [first.n_f, first.n_c], rtol=1e-6):
+                raise ValueError(
+                    "Mie tables have different number concentrations "
+                    "(AOT normalization)"
+                )
+
+        wl = np.concatenate([t.wl_nm for t in tables])
+        if np.unique(wl).size != wl.size:
+            raise ValueError("Mie tables share wavelengths")
+        order = np.argsort(wl)
+
+        def cat(name):
+            return np.concatenate([getattr(t, name) for t in tables])[order]
+
+        return replace(
+            first,
+            wl_nm=wl[order],
+            cext_f=cat("cext_f"),
+            csca_f=cat("csca_f"),
+            cext_c=cat("cext_c"),
+            csca_c=cat("csca_c"),
+            phmx_f=cat("phmx_f"),
+            phmx_c=cat("phmx_c"),
+        )
 
     def select(self, wl_nm: np.ndarray) -> MieTable:
         """Subset to the given wavelengths (must be present in the table)."""
@@ -147,7 +205,8 @@ class RtsosRT(BaseAtmosphere, Writer):
     #: Column order of RTSOS phase matrices (.pmtx files and Mie tables)
     phase_matrix_elements = ("P11", "P22", "P33", "P44", "P12", "P34")
 
-    gsfc_mie_input_template = """\
+    gsfc_mie_input_template = textwrap.dedent(
+        """\
         {n_wl}  # NWV
         {aot_ref_um}  # WAVELENGTH_MICRON_REF
         {band_file}  # CFILE_INSTRUMENT (relative to aux_dir)
@@ -171,6 +230,10 @@ class RtsosRT(BaseAtmosphere, Writer):
         {profile_file}  # CFILE_AP
         gsfc_unused_output.h5  # OUTFILE (not written in Mie-table mode)
         """
+    )
+
+    # Combined Mie table in each aerosol folder under sim_path/mie/
+    mie_table_file = "mie_table.h5"
 
     def __init__(self, full_config, **kwargs):
         self.config = full_config.forward_model.atmosphere
@@ -242,7 +305,8 @@ class RtsosRT(BaseAtmosphere, Writer):
 
         # Set atmosphere profile
         profile_path = self.gas_dir / "atmmod" / self.profile_file
-        if len(f"{self.gas_dir}/atmmod/{self.profile_file}") >= self.max_profile_path:
+        longest = f"{self.gas_dir}/atmmod/afglus_ch4_vmr.dat"
+        if len(longest) > self.max_profile_path:
             raise ValueError(
                 f"RTSOS reads the profile path into {self.max_profile_path} characters; "
                 f"{profile_path} is too long. Use a shorter rtsos gas table path."
@@ -277,9 +341,14 @@ class RtsosRT(BaseAtmosphere, Writer):
 
         # apply ESD correction
         self.esd = load_esd()
-        irr_ref = self.esd[200, 1]
-        irr_cur = self.esd[self.day_of_year - 1, 1]
-        solar_irr = solar_irr * irr_ref**2 / irr_cur**2
+        # irr_ref = self.esd[200, 1]
+        # irr_cur = self.esd[self.dayofyear - 1, 1]
+        # solar_irr = solar_irr * irr_ref**2 / irr_cur**2
+
+        # File irradiance is at 1 AU; scale it to the LUT's day of year
+        # (BaseAtmosphere corrects to the scene's day later)
+        self.esd = load_esd()
+        solar_irr = solar_irr / self.esd[self.dayofyear - 1, 1] ** 2
 
         # stash this for other calcs (in sensor grid)
         self.solar_irr_sensor = resample_spectrum(
@@ -350,6 +419,44 @@ class RtsosRT(BaseAtmosphere, Writer):
             )
 
     @staticmethod
+    def write_mie_table(mie: MieTable, path: Path) -> None:
+        """
+        Write a Mie table in the layout of the tables ``rtsos_GSFC_AC_LUT``
+        writes (the datasets ``read_mie_table`` uses), so ``read_mie_table``
+        reads both. Written to a temporary file and renamed, so an interrupted
+        write never leaves a partial table at ``path``.
+        """
+        tmp = path.with_name(path.name + ".tmp")
+        with h5py.File(tmp, "w") as f:
+            f["WV"] = mie.wl_nm / 1000.0
+            f["SCAT_ANG"] = mie.scat_angle_deg
+            f["CEXTf"], f["CSCATf"] = mie.cext_f, mie.csca_f
+            f["CEXTc"], f["CSCATc"] = mie.cext_c, mie.csca_c
+            # (n_wl, n_angle, 6) stored as RTSOS does, column-major
+            f["PHMXf"] = mie.phmx_f.T
+            f["PHMXc"] = mie.phmx_c.T
+            f["AerosolNumberConcentration_f"] = [mie.n_f]
+            f["AerosolNumberConcentration_c"] = [mie.n_c]
+        tmp.replace(path)
+
+    @staticmethod
+    def mie_part_complete(part: Path, wl_nm: np.ndarray) -> bool:
+        """
+        True if ``part`` holds exactly one readable Mie table covering exactly
+        ``wl_nm`` (a finished run of the planned wavelength group).
+        """
+        found = sorted(part.glob("PHMX_*.h5"))
+        if len(found) != 1:
+            return False
+        try:
+            mie = RtsosRT.read_mie_table(found[0])
+        except (OSError, KeyError):  # damaged or incomplete file
+            return False
+        return mie.wl_nm.shape == wl_nm.shape and np.allclose(
+            mie.wl_nm, wl_nm, rtol=1e-5
+        )
+
+    @staticmethod
     def run_rtsos(exe: Path, args: list[str], cwd: Path) -> None:
         """
         Run an RTSOS executable in ``cwd``, sending its output to the ISOFIT log.
@@ -389,6 +496,53 @@ class RtsosRT(BaseAtmosphere, Writer):
 
         Logger.info(f"{exe.name} finished")
 
+    def write_mie_input(
+        self,
+        run_dir: Path,
+        wl_nm: np.ndarray,
+        aerosol_model: int,
+        fmf: float,
+        rh: float,
+    ) -> Path:
+        """
+        Band file and input file for one GSFC_AC_LUT Mie-table run in ``run_dir``.
+
+        RTSOS opens the band file as ``aux_dir + '/' + CFILE_INSTRUMENT`` and
+        writes the table into ``Mie_Database_Dir``, so both point at ``run_dir``
+        (in Mie-table mode with models <= 20, aux_dir is used for nothing else).
+
+        Returns
+        -------
+        Path
+            The input file.
+        """
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        band_file = run_dir / "rt_bands.txt"
+        lines = ["index wl_um unused unused unused rayleigh_od depolarization"]
+        lines += [
+            f"{i:4d} {wl / 1000.0:.6f} 0.0 0.0 0.0 0.0 0.0"
+            for i, wl in enumerate(wl_nm, start=1)
+        ]
+        band_file.write_text("\n".join(lines) + "\n")
+
+        inp = run_dir / "gsfc_mie.inp"
+        inp.write_text(
+            self.gsfc_mie_input_template.format(
+                n_wl=len(wl_nm),
+                aot_ref_um=self.aot_ref_um,
+                band_file=band_file.name,
+                aux_dir=run_dir,
+                gas_dir=self.gas_dir,
+                mie_dir=run_dir,
+                aerosol_model=aerosol_model,
+                fmf=fmf,
+                rh=rh,
+                profile_file=self.profile_file,
+            )
+        )
+        return inp
+
     def build_mie_table(
         self,
         aerosol_model: int,
@@ -396,67 +550,83 @@ class RtsosRT(BaseAtmosphere, Writer):
         rh: float,
     ) -> MieTable:
         """
-        Aerosol optics across rt_wl grid using rtsos_gsfc_ac_lut executable (MIE_TABLE_CAL=1).
+        Aerosol optics on the RT grid from rtsos_GSFC_AC_LUT (MIE_TABLE_CAL=1).
 
-        NOTE:
-        The table is computed on rt_Wl plus the AOD reference wavelength,
-        which may note be included in the grid. Do this to enforce the normalization
-        total-column extinction = 1 at aot_ref_um.
-        This is a consistent definition across ISOFIT.
+        The table covers ``rt_wl`` plus the AOD reference wavelength, so the
+        normalization (total-column extinction = 1 at ``aot_ref_um``, ISOFIT's
+        AOT550 definition) can be checked.
 
-        TODO: One thing to check. There is some funkiness with the aerosol models.
-        Dependending on the selected aerosol model, fine and coarse fraction
-        cannot be cleanly separated. This implimentation does some workaround
-        that needs to be checked.
+        RTSOS is serial, so the wavelengths are split round-robin into up to
+        ``n_cores`` groups (short, expensive wavelengths spread evenly), one
+        RTSOS run per group in its own ``part<i>/`` folder, run as Ray tasks.
+        The parts are merged into ``mie_table.h5`` and deleted; that table is
+        reused while it covers exactly the needed wavelengths.
+
+        TODO: Depending on the aerosol model, fine and coarse fractions cannot
+        be cleanly separated; the workaround here needs to be checked.
         """
         ref_nm = units.micron_to_nm(self.aot_ref_um)
         mie_wl = np.unique(np.append(self.rt_wl, ref_nm))
+        model_dir = self.mie_dir / f"model{aerosol_model}_fmf{fmf:.2f}_rh{rh:.2f}"
+        table = model_dir / self.mie_table_file
 
-        run_dir = self.mie_dir / f"model{aerosol_model}_fmf{fmf:.2f}_rh{rh:.2f}"
-        run_dir.mkdir(parents=True, exist_ok=True)
+        mie = self.read_mie_table(table) if table.is_file() else None
+        if (
+            mie is None
+            or mie.wl_nm.shape != mie_wl.shape
+            or not np.allclose(mie.wl_nm, mie_wl, rtol=1e-5)
+        ):
+            # A combined table for another grid is rebuilt from parts
+            table.unlink(missing_ok=True)
 
-        tables = sorted(run_dir.glob("PHMX_*.h5"))
-        mie = self.read_mie_table(tables[0]) if len(tables) == 1 else None
+            n_parts = max(1, min(self.n_cores, mie_wl.size))
+            planned = {
+                model_dir / f"part{i:02d}": mie_wl[i::n_parts] for i in range(n_parts)
+            }
 
-        if mie is None or not np.allclose(mie.wl_nm, mie_wl, rtol=1e-5):
-            # RTSOS stops if the file exists
-            for t in tables:
-                t.unlink()
+            # Parts from a run with more cores
+            for part in model_dir.glob("part*"):
+                if part not in planned:
+                    shutil.rmtree(part)
 
-            # Write band file
-            band_file = run_dir / "rt_bands.txt"
-            lines = ["index wl_um unused unused unused rayleigh_od depolarization"]
-            for i, wl in enumerate(mie_wl, start=1):
-                lines.append(f"{i:4d} {wl / 1000.0:.6f} 0.0 0.0 0.0 0.0 0.0")
-            band_file.write_text("\n".join(lines) + "\n")
+            # Reuse finished parts of an interrupted build; clear the rest
+            # (RTSOS stops if a table exists)
+            inputs = []
+            for part, wl in planned.items():
+                if not self.mie_part_complete(part, wl):
+                    shutil.rmtree(part, ignore_errors=True)
+                    inputs.append(
+                        self.write_mie_input(part, wl, aerosol_model, fmf, rh)
+                    )
 
-            inp = run_dir / "gsfc_mie.inp"
-            inp.write_text(
-                self.gsfc_mie_input_template.format(
-                    n_wl=len(self.rt_wl),
-                    aot_ref_um=self.aot_ref_um,
-                    band_file=band_file,
-                    aux_dir=self.aux_dir,
-                    gas_dir=self.gas_dir,
-                    mie_dir=self.mie_dir,
-                    aerosol_model=aerosol_model,
-                    fmf=fmf,
-                    rh=rh,
-                    profile_file=self.profile_file,
-                )
+            Logger.info(
+                f"Building Mie table for {mie_wl.size} wavelengths: "
+                f"{len(inputs)} of {n_parts} parallel runs to do"
             )
-            Logger.info(f"Building Mie table")
-            self.run_rtsos(env["rtsos-gsfc-ac-exe"], [inp.name], cwd=self.mie_dir)
+            if inputs:
+                runner = ray.put(self.run_rtsos)
+                exe = env["rtsos-gsfc-ac-exe"]
+                jobs = [mieTableRun.remote(runner, exe, inp) for inp in inputs]
+                ray.get(jobs)  # re-raises a failed run's error
 
-            tables = sorted(run_dir.glob("PHMX_*.h5"))
-            if len(tables) != 1:
-                raise RuntimeError(
-                    f"Expected one Mie table in {run_dir}, found {len(tables)}; "
-                    f"see log"
-                )
-            mie = self.read_mie_table(tables[0])
+            parts = list(planned)
+            tables = []
+            for part in parts:
+                found = sorted(part.glob("PHMX_*.h5"))
+                if len(found) != 1:
+                    raise RuntimeError(
+                        f"Expected one Mie table in {part}, found {len(found)}; "
+                        "see log"
+                    )
+                tables.append(self.read_mie_table(found[0]))
+            mie = MieTable.concat(tables)
+
+            self.write_mie_table(mie, table)
+            for part in parts:
+                shutil.rmtree(part)
+            Logger.info(f"Mie table written to {table}")
         else:
-            Logger.info(f"Reusing Mie table {tables[0]}")
+            Logger.info(f"Reusing Mie table {table}")
 
         # AOD definition check: total-column extinction at the reference wavelength is 1
         tau_ref = mie.select([ref_nm]).bulk_optics()["tau"][0]
