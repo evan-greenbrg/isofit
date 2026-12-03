@@ -18,6 +18,12 @@ ESSENTIAL = False
 CMD = "rtsos"
 AUX_URL = "https://zenodo.org/records/17410093/files/RTSOS_data_v1.0_20251022.tar.gz?download=1"
 
+RTSOS_CMAKE_ARGS = [
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DCMAKE_Fortran_FLAGS=-finit-logical=false",
+]
+RTSOS_EXECUTABLES = ("rtsos_rao_dg", "rtsos_GSFC_AC_LUT")
+
 
 Logger = logging.getLogger(__name__)
 
@@ -131,53 +137,51 @@ def precheck():
 
 def make(directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE, debug=False):
     """
-    Builds rtsos via cmake
+    Builds rtsos via cmake (Release, with ``RTSOS_CMAKE_ARGS``) and installs the
+    executables into ``<directory>/build/bin``.
 
     Parameters
     ----------
     directory : str
         rtsos directory to build
+    debug : bool, default=False
+        Print the output of each cmake step
+
+    Raises
+    ------
+    RuntimeError
+        If a cmake step fails or an executable is missing afterwards.
 
     Notes
     -----
-    TODO: OS-specific cmake paticulars need to be worked out.
+    TODO: OS-specific cmake particulars need to be worked out.
     This currently only works on MacOS for now with correctly installed cmake and hdf5.
     """
+    directory = Path(directory)
+    build = directory / "build"
+    steps = [
+        (["cmake", "-B", "build", *RTSOS_CMAKE_ARGS], directory),
+        (["cmake", "--build", ".", "--parallel"], build),
+        (["cmake", "--install", ".", "--prefix", "."], build),
+    ]
 
-    def debug_call(call):
-        if call.stdout:
-            print(f"stdout " + "-" * 32 + f"\n{call.stdout.decode()}")
-        if call.stderr:
-            print(f"stderr " + "-" * 32 + f"\n{call.stderr.decode()}")
+    for cmd, cwd in steps:
+        call = subprocess.run(cmd, cwd=cwd, stdout=stdout, stderr=stderr)
+        if debug or call.returncode != 0:
+            for name, out in (("stdout", call.stdout), ("stderr", call.stderr)):
+                if out:
+                    print(f"{name} " + "-" * 32 + f"\n{out.decode()}")
+        if call.returncode != 0:
+            raise RuntimeError(
+                f"Building rtsos failed at `{' '.join(cmd)}` (exit code {call.returncode})"
+            )
 
-    try:
-        # Build the build directory
-        kwargs = dict(
-            shell=True,
-            check=True,
-            stdout=stdout,
-            stderr=stderr,
-            cwd=directory,
-        )
-        cmake_call = subprocess.run("cmake -B build", **kwargs)
-        if debug:
-            debug_call(cmake_call)
-
-        # Make the executables
-        kwargs["cwd"] = str(Path(directory) / "build")
-        build_call = subprocess.run("cmake --build .", **kwargs)
-        if debug:
-            debug_call(build_call)
-        install_call = subprocess.run("cmake --install . --prefix .", **kwargs)
-        if debug:
-            debug_call(install_call)
-
-    except subprocess.CalledProcessError as e:
-        print(f"Building rtsos failed, exit code: {e.returncode}")
-        print(e.stderr)
+    missing = [e for e in RTSOS_EXECUTABLES if not (build / "bin" / e).is_file()]
+    if missing:
+        raise RuntimeError(f"rtsos build finished but {missing} not in {build / 'bin'}")
 
 
-def download(path=None, tag="latest", overwrite=False, debug_make=False, **_):
+def download(path=None, tag="v1.1.0", overwrite=False, debug_make=False, **_):
     """
     Downloads RTSOS from https://github.com/aoog-umbc/rtsos.
     Downloads Auxiliary data from https://zenodo.org/records/17410093
@@ -207,7 +211,7 @@ def download(path=None, tag="latest", overwrite=False, debug_make=False, **_):
     avail = pullFromRepo("aoog-umbc", "rtsos", tag, output, overwrite=overwrite)
 
     # TODO: Make the aux download optional contingent on flag or other
-    aux_file_dir = output / "aux_files"
+    aux_file_dir = Path(env["data"]) / "rtsos_aux_files"
     env.changeKey("rtsos-aux-files", str(aux_file_dir))
 
     # For now just check if dir exists
