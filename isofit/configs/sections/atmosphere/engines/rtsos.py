@@ -223,7 +223,8 @@ class RtsosConfig(SectionModel):
     )
 
     aerosol_model: int = Field(
-        description="RTSOS built-in aerosol model index (IAEROSOL)",
+        le=20,
+        description="RTSOS built-in aerosol model index (IAEROSOL); -1 or 1-20 (dust models 21-30 not supported)",
         examples=[-1],
     )
 
@@ -248,11 +249,6 @@ class RtsosConfig(SectionModel):
         gt=0,
         description="Scale height of the exponential aerosol vertical profile (km)",
         examples=[2.0],
-    )
-
-    sensor_altitude_km: Optional[list[float]] = Field(
-        description="Airborne sensor altitude(s) above the surface (km). Null for TOA only",
-        examples=[None, [5.5]],
     )
 
     albedo_alpha: float = Field(
@@ -308,10 +304,5 @@ class RtsosConfig(SectionModel):
 
         if self.grid.refine and self.gas_mode != "layer":
             raise ValueError("grid.refine is only used with gas_mode 'layer'")
-
-        if self.sensor_altitude_km is not None:
-            if any(z <= 0 for z in self.sensor_altitude_km):
-                raise ValueError("sensor_altitude_km values must be > 0")
-            self.sensor_altitude_km = sorted(set(self.sensor_altitude_km))
 
         return self

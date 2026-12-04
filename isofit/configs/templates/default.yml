@@ -245,16 +245,16 @@ rtsos:
         data_dir: ${env.rtsos}/aux_files
         grid:
           start_nm: 350.0
-          end_nm: 2300.0
+          end_nm: 2200.0
           n: 28
           spacing: log
           refine: null
         gas_mode: external
         gas_providers:
           - name: rtsos
-            path: ${env.rtsos}/aux_files/Gas_Absorption_Coefficients
+            path: ${env.data}/rtsos_aux_files/Gas_Absorption_Coefficients
             start_nm: 396.0
-            end_nm: 2300.0
+            end_nm: 2200.0
             gases: [H2O, CO2, CH4, O2, O3, NO2, O2O2]
         gas_bin_nm: null
         aerosol_model: -1
@@ -263,7 +263,6 @@ rtsos:
         relative_humidity: 0.8
         aerosol_scale_height_km: 2.0
         template_file: null
-        sensor_altitude_km: null
         albedo_alpha: 0.2
         numerics:
           ncol: 40

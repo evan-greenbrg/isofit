@@ -97,6 +97,7 @@ def apply_oe(
     analytical_line=False,
     ray_temp_dir="/tmp/ray",
     emulator_base=None,
+    rtsos_base_dir=None,
     segmentation_size=40,
     num_neighbors=[],
     atm_sigma=[2],
@@ -441,7 +442,11 @@ def apply_oe(
     logging.info("...Data file checks complete")
 
     lut_params = tmpl.LUTConfig(
-        lut_config_file, emulator_base, no_min_lut_spacing, atmosphere_type
+        lut_config_file,
+        emulator_base,
+        rtsos_base_dir is not None,
+        no_min_lut_spacing,
+        atmosphere_type,
     )
 
     logging.info("Setting up files and directories....")
@@ -705,6 +710,7 @@ def apply_oe(
         "use_superpixels": use_superpixels,
         "surface_category": surface_category,
         "emulator_base": emulator_base,
+        "rtsos_base_dir": rtsos_base_dir,
         "uncorrelated_radiometric_uncertainty": uncorrelated_radiometric_uncertainty,
         "prebuilt_lut_path": prebuilt_lut,
         "inversion_windows": sensor_inversion_windows,
@@ -1041,6 +1047,7 @@ def apply_oe(
 @click.option("--analytical_line", is_flag=True, default=False)
 @click.option("--ray_temp_dir", default="/tmp/ray")
 @click.option("--emulator_base")
+@click.option("--rtsos_base_dir")
 @click.option("--segmentation_size", default=40)
 @click.option("--num_neighbors", "-nn", type=int, multiple=True)
 @click.option("--atm_sigma", "-as", type=float, multiple=True, default=[2])

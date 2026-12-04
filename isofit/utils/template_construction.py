@@ -420,6 +420,7 @@ class LUTConfig:
         self,
         lut_config_file: str = None,
         emulator: str = None,
+        rtsos: bool = False,
         no_min_lut_spacing: bool = False,
         atmosphere_type="ATM_MIDLAT_SUMMER",
         **kwargs,
@@ -516,7 +517,7 @@ class LUTConfig:
                 setattr(self, key, valid_range)
 
         # Make sure the low end of the aerosol range is used
-        if emulator is not None and os.path.splitext(emulator)[1] != ".jld2":
+        if (emulator is not None and os.path.splitext(emulator)[1] != ".jld2") or rtsos:
             self.aot_550_range = self.aerosol_2_range
             self.aot_550_spacing = self.aerosol_2_spacing
             self.aot_550_spacing_min = self.aerosol_2_spacing_min
@@ -730,6 +731,7 @@ def build_config(
     n_cores: int = -1,
     surface_category="multicomponent_surface",
     emulator_base: str = None,
+    rtsos_base_dir: str = None,
     uncorrelated_radiometric_uncertainty: float = 0.0,
     multiple_restarts: bool = False,
     segmentation_size=400,
@@ -866,6 +868,7 @@ def build_config(
                 co2_lut_grid=co2_lut_grid,
                 elevation_lut_grid=elevation_lut_grid,
                 emulator_base=emulator_base,
+                rtsos_base_dir=rtsos_base_dir,
                 multipart_transmittance=multipart_transmittance,
                 prebuilt_lut_path=prebuilt_lut_path,
                 presolve=presolve,
@@ -1158,6 +1161,7 @@ def load_climatology(
         else:
             init_value = get_aerosol_initial_value(alr[0], alr[1])
             prior_sigma = 0.10
+
         aerosol_state_vector["AOT550"] = {
             "bounds": [float(alr[0]), float(alr[1])],
             "scale": 1,
@@ -1584,6 +1588,7 @@ def make_atmosphere_config(
     co2_lut_grid: np.array = None,
     elevation_lut_grid: np.array = None,
     emulator_base: str = None,
+    rtsos_base_dir: str = None,
     multipart_transmittance: bool = False,
     prebuilt_lut_path: str = None,
     presolve: bool = False,
@@ -1625,6 +1630,8 @@ def make_atmosphere_config(
             engine_name = "kernelflows"
         else:
             engine_name = "srtmnet"
+    elif rtsos_base_dir is not None:
+        engine_name = "rtsos"
     elif modtran_path is not None:
         if "libradtran" in modtran_path.lower():
             engine_name = "libradtran"
@@ -1676,8 +1683,12 @@ def make_atmosphere_config(
                 atmosphere_rte["emulator_aux_file"] = abspath(
                     os.path.splitext(emulator_base)[0] + "_aux.npz"
                 )
+    elif engine_name == "rtsos":
+        atmosphere_rte["base_dir"] = rtsos_base_dir
+
     else:
         atmosphere_rte["base_dir"] = modtran_path
+
     atmosphere_config["engine"].update(atmosphere_rte)
 
     if aerosol_model_file is not None and engine_name in ("modtran", "sixs"):
@@ -1685,6 +1696,8 @@ def make_atmosphere_config(
 
     if engine_name == "libradtran":
         atmosphere_config["engine"]["band_model"] = libradtran_band_model
+
+    print(atmosphere_config)
 
     # First, build the general lut grid
     lut_grid = {
