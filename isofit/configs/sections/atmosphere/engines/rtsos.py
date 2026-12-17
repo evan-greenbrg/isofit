@@ -15,12 +15,16 @@ from pydantic import (
     DirectoryPath,
     Field,
     FilePath,
+    field_validator,
     model_validator,
 )
 
 from isofit.configs.base import SectionModel
 
 from . import standardName
+
+# Relative humidities of RTSOS's aerosol tables (models 1-20)
+RTSOS_TABLE_RH = (0.30, 0.50, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95)
 
 
 class RtsosNumerics(BaseModel):
@@ -61,57 +65,9 @@ class RtsosNumerics(BaseModel):
     )
 
 
-class RtsosGasProvider(BaseModel):
-    """
-    One source of prebuilt gas cross-section tables, valid over a wavelength range.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    name: Literal["rtsos", "hitran_ext"] = Field(
-        description=(
-            "Table source: ``rtsos`` (RTSOS Gas_Absorption_Coefficients) or "
-            "``hitran_ext`` (prebuilt HITRAN extension in the same HDF5 layout)"
-        ),
-        examples=["rtsos"],
-    )
-
-    path: str = Field(
-        description="Directory containing the prebuilt cross-section files",
-        examples=["/opt/rtsos/data/Gas_Absorption_Coefficients"],
-    )
-
-    start_nm: float = Field(
-        gt=0,
-        description="Start of the wavelength range served by this provider (nm)",
-        examples=[396.0],
-    )
-
-    end_nm: float = Field(
-        gt=0,
-        description="End of the wavelength range served by this provider (nm)",
-        examples=[2300.0],
-    )
-
-    gases: list[str] = Field(
-        min_length=1,
-        description="Gases read from this provider",
-        examples=[["H2O", "CO2", "CH4"]],
-    )
-
-    @model_validator(mode="after")
-    def check_range(self):
-        if self.end_nm <= self.start_nm:
-            raise ValueError(
-                f"Gas provider {self.name!r}: end_nm ({self.end_nm}) must be greater "
-                f"than start_nm ({self.start_nm})"
-            )
-        return self
-
-
 class RtsosGrid(BaseModel):
     """
-    Monochromatic RT wavelength grid (backbone plus optional refinement).
+    Monochromatic RT wavelength grid, evenly spaced in ln(wavelength).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -130,21 +86,8 @@ class RtsosGrid(BaseModel):
 
     n: int = Field(
         gt=1,
-        description="Number of backbone wavelengths",
-        examples=[28],
-    )
-
-    spacing: Literal["log"] = Field(
-        description="Backbone spacing. ``log``: evenly spaced in ln(wavelength)",
-        examples=["log"],
-    )
-
-    refine: Optional[list[tuple[float, float, float]]] = Field(
-        description=(
-            "Refinement segments (start_nm, end_nm, step_nm) added to the backbone. "
-            "Only used with gas_mode ``layer``"
-        ),
-        examples=[None, [(755.0, 775.0, 0.5)]],
+        description="Number of wavelengths, endpoints included",
+        examples=[29],
     )
 
     @model_validator(mode="after")
@@ -153,12 +96,6 @@ class RtsosGrid(BaseModel):
             raise ValueError(
                 f"grid: end_nm ({self.end_nm}) must be greater than start_nm ({self.start_nm})"
             )
-        for seg in self.refine or []:
-            a, b, step = seg
-            if not (a < b and step > 0):
-                raise ValueError(
-                    f"grid.refine segment {seg} must satisfy start < end and step > 0"
-                )
         return self
 
 
@@ -172,9 +109,9 @@ class RtsosConfig(SectionModel):
     Examples
     --------
     >>> from isofit.configs.sections.atmosphere.engines import RtsosConfig
-    >>> rtsos = RtsosConfig(base="rtsos", sensor_altitude_km=[5.5])
-    >>> rtsos.name, rtsos.sensor_altitude_km
-    ('rtsos', [5.5])
+    >>> rtsos = RtsosConfig(base="rtsos")
+    >>> rtsos.name, rtsos.grid.n
+    ('rtsos', 29)
     """
 
     section = "forward_model.atmosphere.engine"
@@ -195,36 +132,28 @@ class RtsosConfig(SectionModel):
     )
 
     data_dir: str = Field(
-        description="RTSOS data directory (Mie database, auxiliary profiles)",
-        examples=["/opt/rtsos/data"],
+        description=(
+            "RTSOS's gas data directory (Gas_Absorption_Coefficients): atmosphere "
+            "profiles and the CH4 profile in atmmod/, the O3 and NO2 cross "
+            "sections; also passed to rtsos_GSFC_AC_LUT"
+        ),
+        examples=["/opt/isofit/data/rtsos_aux_files/Gas_Absorption_Coefficients"],
+    )
+
+    gas_file: str = Field(
+        description=(
+            "Gas absorption file (Zarr store, schema 1.0) with the line, "
+            "water-vapour continuum and O2 collision-induced absorption"
+        ),
+        examples=["/opt/isofit/data/rtsos_aux_files/gas_absorption_v1.zarr"],
     )
 
     grid: RtsosGrid = Field(
         description="Monochromatic RT wavelength grid",
     )
 
-    gas_mode: Literal["external", "layer"] = Field(
-        description=(
-            "``external``: gas-free RT, gas applied as a separate transmittance. "
-            "``layer``: per-layer gas optical depth inside the RT (can be implemented)"
-        ),
-        examples=["external"],
-    )
-
-    gas_providers: list[RtsosGasProvider] = Field(
-        min_length=1,
-        description="Ordered, non-overlapping sources of prebuilt gas cross sections",
-    )
-
-    gas_bin_nm: Optional[float] = Field(
-        gt=0,
-        description="Optional binning of the gas-table grid (nm). Null keeps the native grid",
-        examples=[None, 0.02],
-    )
-
     aerosol_model: int = Field(
-        le=20,
-        description="RTSOS built-in aerosol model index (IAEROSOL); -1 or 1-20 (dust models 21-30 not supported)",
+        description="RTSOS built-in aerosol model index (IAEROSOL): -1 or 1-20 (dust models 21-30 not supported)",
         examples=[-1],
     )
 
@@ -233,7 +162,7 @@ class RtsosConfig(SectionModel):
         le=1,
         description=(
             "Fine-mode volume fraction (RTSOS AeroFMF). Used only with "
-            "aerosol_model -1; models 11-20 use their own value"
+            "aerosol_model -1; models 1-20 use their own value"
         ),
         examples=[0.5],
     )
@@ -241,7 +170,11 @@ class RtsosConfig(SectionModel):
     relative_humidity: float = Field(
         ge=0,
         lt=1,
-        description="Relative humidity used for aerosol hygroscopic growth (0-1)",
+        description=(
+            "Relative humidity used for aerosol hygroscopic growth (0-1). "
+            "Models 1-20 take one of RTSOS's table values: "
+            + ", ".join(f"{rh:.2f}" for rh in RTSOS_TABLE_RH)
+        ),
         examples=[0.8],
     )
 
@@ -283,26 +216,26 @@ class RtsosConfig(SectionModel):
         examples=[False],
     )
 
+    @field_validator("aerosol_model")
+    @classmethod
+    def check_aerosol_model(cls, value: int) -> int:
+        if value != -1 and not 1 <= value <= 20:
+            raise ValueError(
+                f"aerosol_model must be -1 or 1-20 (dust models 21-30 are not supported), got {value}"
+            )
+        return value
+
     @model_validator(mode="after")
-    def check_consistency(self):
+    def check_relative_humidity(self):
         """
-        Cross-field checks.
-
-        Raises
-        ------
-        ValueError
-            If gas providers overlap or are unordered, refinement is requested
-            without per-layer gas, or sensor altitudes are not positive.
+        Models 1-20 take a relative humidity from RTSOS's table (RTSOS
+        would only warn and use the nearest one).
         """
-        provs = self.gas_providers
-        for a, b in zip(provs[:-1], provs[1:]):
-            if b.start_nm < a.end_nm:
-                raise ValueError(
-                    f"gas_providers must be ordered and non-overlapping: {a.name!r} "
-                    f"ends at {a.end_nm} nm but {b.name!r} starts at {b.start_nm} nm"
-                )
-
-        if self.grid.refine and self.gas_mode != "layer":
-            raise ValueError("grid.refine is only used with gas_mode 'layer'")
-
+        on_table = any(abs(self.relative_humidity - rh) < 1e-9 for rh in RTSOS_TABLE_RH)
+        if self.aerosol_model != -1 and not on_table:
+            raise ValueError(
+                f"relative_humidity {self.relative_humidity} is not in RTSOS's table for "
+                f"aerosol_model {self.aerosol_model}; use one of "
+                + ", ".join(f"{rh:.2f}" for rh in RTSOS_TABLE_RH)
+            )
         return self

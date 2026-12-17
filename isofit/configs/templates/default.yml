@@ -242,28 +242,19 @@ rtsos:
       engine:
         name: rtsos
         base_dir: ${env.rtsos}
-        data_dir: ${env.rtsos}/aux_files
+        data_dir: ${env.data}/rtsos_aux_files/Gas_Absorption_Coefficients
+        gas_file: ${env.data}/rtsos_aux_files/gas_absorption_v1.zarr
         grid:
           start_nm: 350.0
-          end_nm: 2200.0
-          n: 28
-          spacing: log
-          refine: null
-        gas_mode: external
-        gas_providers:
-          - name: rtsos
-            path: ${env.data}/rtsos_aux_files/Gas_Absorption_Coefficients
-            start_nm: 396.0
-            end_nm: 2200.0
-            gases: [H2O, CO2, CH4, O2, O3, NO2, O2O2]
-        gas_bin_nm: null
-        aerosol_model: -1
+          end_nm: 2650.0
+          n: 29
+        aerosol_model: 1
         mie_table_file: null
-        fine_mode_fraction: 0.5
+        fine_mode_fraction: 0.8
         relative_humidity: 0.8
         aerosol_scale_height_km: 2.0
         template_file: null
-        albedo_alpha: 0.2
+        albedo_alpha: 0.5
         numerics:
           ncol: 40
           nquad_a: 48
@@ -271,3 +262,10 @@ rtsos:
           maxlord: 48
           maxmord: 30
         keep_raw: false
+      lut_grid:
+        AOT550_FINE: [0.0, 0.05, 0.1, 0.2, 0.4, 0.8]
+        AOT550_COARSE: [0.0, 0.05, 0.1, 0.2, 0.4]
+        H2OSTR: [0.5, 1.0, 2.0, 3.0, 4.0]
+      statevector:
+        AOT550_FINE:   {bounds: [0.0, 0.8], scale: 1, init: 0.06, prior_mean: 0.06, prior_sigma: 0.2}
+        AOT550_COARSE: {bounds: [0.0, 0.4], scale: 1, init: 0.03, prior_mean: 0.03, prior_sigma: 0.1}
