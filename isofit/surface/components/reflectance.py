@@ -6,7 +6,7 @@ import numpy as np
 from scipy.linalg import norm
 
 from isofit.core.common import svd_inv_sqrt
-from isofit.surface.components.base import Rho, SurfaceComponent
+from isofit.surface.components.base import SurfaceComponent
 from isofit.surface.distance import (
     euclidean_distance,
     spectral_angle_distance,
@@ -143,7 +143,7 @@ class ReflectanceComponent(SurfaceComponent):
     def rho(self, x_surface, geom, rho):
         lamb = self.calc_lamb(x_surface)
 
-        return Rho(dir_dir=rho.dir_dir + lamb, dif_dir=rho.dif_dir + lamb)
+        return rho._replace(dir_dir=rho.dir_dir + lamb, dif_dir=rho.dif_dir + lamb)
 
     def drho_dx(self, x_surface, geom):
         return np.eye(len(self.idx))

@@ -317,7 +317,7 @@ class GlintModelSurface(MultiComponentSurface):
 
     def drdn_dsurface(
         self,
-        rho_dif_dif,
+        rho,
         drfl_dsurface,
         dLs_dsurface,
         s_alb,
@@ -337,7 +337,7 @@ class GlintModelSurface(MultiComponentSurface):
         drdn_drfl = self.drdn_drfl(
             L_tot,
             s_alb,
-            rho_dif_dif,
+            rho.dif_dif,
             L_dir_dir=L_dir_dir,
             L_dir_dif=L_dir_dif,
             L_dif_dir=L_dif_dir,

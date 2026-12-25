@@ -6,8 +6,8 @@ import numpy as np
 from scipy.linalg import block_diag
 
 from isofit.core.common import PriorUpdate
-from isofit.surface.components import COMPONENTS, Rho
-from isofit.surface.surface import Surface
+from isofit.surface.components import COMPONENTS
+from isofit.surface.surface import Rho, Surface
 
 
 class CompositeSurface(Surface):
@@ -89,47 +89,57 @@ class CompositeSurface(Surface):
         """Lambertian reflectance."""
         return x_surface[self.idx_lamb]
 
-    def calc_rfl(self, x_surface, geom):
-        """Reflectance of the target for direct and for diffuse downward light."""
-        rho = Rho(dir_dir=np.zeros(self.n_wl), dif_dir=np.zeros(self.n_wl))
+    def calc_rho(self, x_surface, geom):
+        """All four reflectance terms. Without a background reflectance the
+        surroundings are taken to equal the target."""
+        zeros = np.zeros(self.n_wl)
+        rho = Rho(zeros, zeros, *self.background(geom))
         for component in self.components.values():
             rho = component.rho(x_surface, geom, rho)
 
-        return tuple(rho)
+        return rho.tied()
+
+    def calc_rfl(self, x_surface, geom):
+        """Reflectance of the target for direct and for diffuse downward light."""
+        rho = self.calc_rho(x_surface, geom)
+
+        return rho.dir_dir, rho.dif_dir
 
     def drfl_dsurface(self, x_surface, geom):
         """Derivative of the reflectance terms that each state element changes."""
         return np.hstack([c.drho_dx(x_surface, geom) for c in self.components.values()])
 
-    def drdn_drho(
-        self, L_tot, s_alb, rho_dif_dif, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
-    ):
+    def drdn_drho(self, rho, L_tot, s_alb, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif):
         """Derivative of radiance with respect to each of the Rho fields.
 
-        Without a background reflectance the surroundings equal the target, so
-        their terms are included.
+        Re-reflection from nearby terrain also depends on rho.dif_dif and is left
+        out. Without a background reflectance its terms equal the target's, so
+        their derivatives are added to those.
         """
-        D = 1 - s_alb * rho_dif_dif
         if not self.multipart_transmittance:
-            return np.stack([L_tot / D**2, np.zeros_like(L_tot)], axis=1)
+            zeros = np.zeros_like(L_tot)
+            dir_dir = L_tot / (1 - s_alb * rho.dir_dir) ** 2
+            return np.stack([dir_dir, zeros, zeros, zeros], axis=1)
 
+        D = 1 - s_alb * rho.dif_dif
         L_target = L_dir_dir + L_dif_dir
         dir_dir = L_dir_dir
         dif_dir = L_dif_dir + L_target * (1 / D - 1)
+        dir_dif = L_dir_dif
+        dif_dif = (
+            L_dif_dif
+            + L_target * rho.dif_dir * s_alb / D**2
+            + (L_dir_dif + L_dif_dif) * (1 / D**2 - 1)
+        )
         if not self.use_background_rfl:
-            dir_dir = dir_dir + L_dir_dif
-            dif_dir = (
-                dif_dir
-                + L_dif_dif
-                + L_target * rho_dif_dif * s_alb / D**2
-                + (L_dir_dif + L_dif_dif) * (1 / D**2 - 1)
-            )
+            dir_dir, dir_dif = dir_dir + dir_dif, np.zeros_like(dir_dif)
+            dif_dir, dif_dif = dif_dir + dif_dif, np.zeros_like(dif_dif)
 
-        return np.stack([dir_dir, dif_dir], axis=1)
+        return np.stack([dir_dir, dif_dir, dir_dif, dif_dif], axis=1)
 
     def drdn_dsurface(
         self,
-        rho_dif_dif,
+        rho,
         drfl_dsurface,
         dLs_dsurface,
         s_alb,
@@ -143,9 +153,9 @@ class CompositeSurface(Surface):
         """Derivative of radiance with respect to the surface state. No component
         emits, so the emission terms are unused."""
         drdn_drho = self.drdn_drho(
+            rho=rho,
             L_tot=L_tot,
             s_alb=s_alb,
-            rho_dif_dif=rho_dif_dif,
             L_dir_dir=L_dir_dir,
             L_dir_dif=L_dir_dif,
             L_dif_dir=L_dif_dir,
@@ -168,7 +178,7 @@ class CompositeSurface(Surface):
         """Linear model of radiance for the AOE inner loop (Susiluoto, 2025).
 
         Not a derivative: light trapped between surface and atmosphere is held
-        fixed at rho_dif_dif.
+        fixed at rho_dif_dif, and so is the background's own radiance.
         """
         if rho_dif_dif is None:
             rho_dif_dif = geom.bg_rfl
@@ -180,6 +190,8 @@ class CompositeSurface(Surface):
             coefficients = [L_dir, L_dif + (L_dir + L_dif) * (1 / D - 1)]
         else:
             coefficients = [L_tot / D, np.zeros_like(L_tot)]
+        # The background terms
+        coefficients += [np.zeros_like(L_tot)] * 2
 
         # The derivatives don't depend on the state, since rho is linear in it
         drfl_dsurface = self.drfl_dsurface(np.array(self.init), geom)

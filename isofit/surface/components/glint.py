@@ -6,7 +6,7 @@ import numpy as np
 
 from isofit.core import units
 from isofit.core.common import PriorUpdate, eps, resample_spectrum
-from isofit.surface.components.base import Rho, SurfaceComponent
+from isofit.surface.components.base import SurfaceComponent
 from isofit.surface.surface_glint_model import (
     DefaultSkyGlintPrior,
     DefaultSunGlintPrior,
@@ -88,7 +88,7 @@ class GlintComponent(SurfaceComponent):
         sky, sun = (np.clip(x_surface[i], *self.surface.bounds[i]) for i in self.idx)
         fresnel = self.fresnel_rf(geom.observer_zenith)
 
-        return Rho(
+        return rho._replace(
             dir_dir=rho.dir_dir + sun * fresnel, dif_dir=rho.dif_dir + sky * fresnel
         )
 

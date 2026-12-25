@@ -37,6 +37,26 @@ class DefaultState(NamedTuple):
     init: float
 
 
+class Rho(NamedTuple):
+    """Reflectance by light path, named for downward then upward light.
+
+    Light scattered into the sensor's view on its way up comes from the
+    surroundings, so the last two terms are the background's.
+    """
+
+    dir_dir: np.ndarray
+    dif_dir: np.ndarray
+    dir_dif: np.ndarray = None
+    dif_dif: np.ndarray = None
+
+    def tied(self):
+        """Gives missing background terms the target's values."""
+        return self._replace(
+            dir_dif=self.dir_dir if self.dir_dif is None else self.dir_dif,
+            dif_dif=self.dif_dir if self.dif_dif is None else self.dif_dif,
+        )
+
+
 class Surface:
     """A model of the surface.
 
@@ -129,6 +149,19 @@ class Surface:
         # ToDo: Future use of calc_rfl() is to return a direct and diffuse surface reflectance quantity.
         #  As long as this is not implemented, return the same reflectance vector for both.
         return self.rfl, self.rfl
+
+    @staticmethod
+    def background(geom):
+        """Background terms of Rho, None without a background reflectance."""
+        has_background = isinstance(geom.bg_rfl, np.ndarray)
+
+        return (geom.bg_rfl, geom.bg_rfl) if has_background else (None, None)
+
+    def calc_rho(self, x_surface, geom):
+        """All four reflectance terms. Without a background reflectance the
+        surroundings are taken to equal the target."""
+
+        return Rho(*self.calc_rfl(x_surface, geom), *self.background(geom)).tied()
 
     def drfl_dsurface(self, x_surface, geom):
         """Partial derivative of reflectance with respect to state vector,

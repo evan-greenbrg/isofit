@@ -3,18 +3,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import NamedTuple
 
 import numpy as np
 
 from isofit.core.common import PriorUpdate
-
-
-class Rho(NamedTuple):
-    """Target reflectance for direct and diffuse downward light."""
-
-    dir_dir: np.ndarray
-    dif_dir: np.ndarray
 
 
 class SurfaceComponent(ABC):
@@ -53,7 +45,8 @@ class SurfaceComponent(ABC):
 
     @abstractmethod
     def rho(self, x_surface, geom, rho):
-        """Applies this component to the reflectance terms."""
+        """Applies this component to the reflectance terms. The background terms
+        are None without a background reflectance."""
 
     @abstractmethod
     def drho_dx(self, x_surface, geom):
