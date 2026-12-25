@@ -32,7 +32,7 @@ def band_mean(vals):
     return np.mean(vals, axis=0)
 
 
-def class_priority(vals, thresh=0.25):
+def class_priority(vals, thresh=0.95):
     """
     Wrapper for the priority reducer. This might not be the correct
     place for this reducer. The rules are as follows:
@@ -51,6 +51,7 @@ def class_priority(vals, thresh=0.25):
     unique, counts = np.unique(vals, return_counts=True)
     pct_counts = counts / np.sum(counts)
 
+    surf_class = 0
     for u, c in zip(unique, pct_counts):
         if c >= thresh:
             surf_class = u
