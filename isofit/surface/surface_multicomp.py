@@ -383,8 +383,11 @@ class MultiComponentSurface(Surface):
         AOE inner loop (see Susiluoto, 2025).
         """
 
+        if rho_dif_dif is None:
+            rho_dif_dif = geom.bg_rfl
+
         theta = self.evaluate_theta(
-            s_alb, geom, L_tot, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
+            s_alb, rho_dif_dif, L_tot, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
         )
 
         H = np.eye(self.n_wl, self.n_wl)
@@ -395,26 +398,26 @@ class MultiComponentSurface(Surface):
     def evaluate_theta_homogeneous_bgrfl(
         self,
         s_alb,
-        geom,
+        rho_dif_dif,
         L_tot,
         L_dir_dir,
         L_dir_dif,
         L_dif_dir,
         L_dif_dif,
     ):
-        return L_tot + (L_tot * (geom.bg_rfl * s_alb) / (1 - (geom.bg_rfl * s_alb)))
+        return L_tot + (L_tot * (rho_dif_dif * s_alb) / (1 - (rho_dif_dif * s_alb)))
 
     def evaluate_theta_heterogeneous_bgrfl(
         self,
         s_alb,
-        geom,
+        rho_dif_dif,
         L_tot,
         L_dir_dir,
         L_dir_dif,
         L_dif_dir,
         L_dif_dif,
     ):
-        return (L_dir_dir + L_dif_dir) / (1 - (geom.bg_rfl * s_alb))
+        return (L_dir_dir + L_dif_dir) / (1 - (rho_dif_dif * s_alb))
 
     def summarize(self, x_surface, geom):
         """Summary of state vector."""

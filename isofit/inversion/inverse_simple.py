@@ -255,7 +255,6 @@ def invert_analytical(
 
     # Surface reflectance at the wl resolution of fm.RT
     rho_dif_dif = fm.calc_rho(sub_surface, geom).dif_dif
-    geom.bg_rfl = rho_dif_dif
 
     # Get all the atmosphere quantities
     r, L_tot, L_dir_dir, L_dif_dir, L_dir_dif, L_dif_dif = (
