@@ -21,9 +21,13 @@ from __future__ import annotations
 
 import numpy as np
 from scipy.linalg import block_diag, norm
-from scipy.ndimage import gaussian_filter1d
 
 from isofit.core.common import svd_inv_sqrt
+from isofit.surface.distance import (
+    euclidean_distance,
+    spectral_angle_distance,
+    spectral_gradient_angle,
+)
 from isofit.surface.surface import Surface
 
 
@@ -155,11 +159,13 @@ class MultiComponentSurface(Surface):
 
         # Only support euclidean distance comparrison for now
         if self.selection_metric == "SGA":
-            mds = self.spectral_gradient_angle(lamb_ref, np.array(self.mus))
+            mds = spectral_gradient_angle(
+                lamb_ref, np.array(self.mus), self.wl[self.idx_ref]
+            )
         elif self.selection_metric == "SpecAngle":
-            mds = self.spectral_angle_distance(lamb_ref, np.array(self.mus))
+            mds = spectral_angle_distance(lamb_ref, np.array(self.mus))
         elif self.selection_metric == "Euclidean":
-            mds = self.euclidean_distance(
+            mds = euclidean_distance(
                 lamb_ref,
                 np.array(self.mus),
             )
@@ -420,26 +426,3 @@ class MultiComponentSurface(Surface):
             return ""
 
         return "Component: %i" % self.component(x_surface, geom)
-
-    @staticmethod
-    def euclidean_distance(lamb_ref, mus):
-        return np.sum(np.power(lamb_ref[np.newaxis, :] - mus, 2), axis=1)
-
-    @staticmethod
-    def spectral_angle_distance(lamb_ref, mus):
-        cos_theta = np.einsum("k,ik->i", lamb_ref, mus) / (
-            np.linalg.norm(lamb_ref) * np.linalg.norm(mus, axis=1)
-        )
-
-        return np.arccos(np.clip(cos_theta, -1.0, 1.0))
-
-    def spectral_gradient_angle(self, lamb_ref, mus):
-        def gradient(wl, val, sigma=2):
-            val = gaussian_filter1d(val, sigma=sigma)
-            return np.gradient(val, wl)
-
-        grads = np.array([gradient(self.wl[self.idx_ref], mu) for mu in mus])
-
-        return self.spectral_angle_distance(
-            gradient(self.wl[self.idx_ref], lamb_ref), grads
-        )

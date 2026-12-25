@@ -50,6 +50,8 @@ glint:
         uncorrelated_radiometric_uncertainty: 0.01
 
     atmosphere:
+      # Glint needs direct and diffuse light separately
+      multipart_transmittance: true
       lut_grid:
         H2OSTR: [0.2, 1.0, 2.0, 3.0, 4.0, 5.0]
         AOT550: [0.001, 0.25, 0.5, 0.75, 1.0]

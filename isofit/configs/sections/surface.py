@@ -10,7 +10,15 @@ from pathlib import Path
 from typing import Dict, Literal, Optional
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, FilePath, NonNegativeInt
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    FilePath,
+    NonNegativeInt,
+    field_validator,
+    model_validator,
+)
 from scipy.io import loadmat
 
 from isofit.configs.base import SectionModel
@@ -26,6 +34,49 @@ SurfaceCategory = Literal[
     "thermal_surface",
     "lut_surface",
 ]
+
+SurfaceComponentName = Literal["reflectance", "glint"]
+
+COMPONENTS_DESCRIPTION = (
+    "Parts of the surface state, in any order. 'reflectance' is required, and 'glint' "
+    "adds sun and sky glint. When set, the surface is assembled from these instead of "
+    "the class named by surface_category"
+)
+
+
+def validate_components(components: Optional[list[str]]) -> Optional[list[str]]:
+    """
+    Check that a component list includes reflectance and has no duplicates.
+    """
+    if components is None:
+        return components
+    if "reflectance" not in components:
+        raise ValueError("components must include 'reflectance'")
+    if len(set(components)) != len(components):
+        raise ValueError(f"components has duplicates: {components}")
+
+    return components
+
+
+def category_from_components(
+    components: Optional[list[str]], category: Optional[str]
+) -> Optional[str]:
+    """
+    Surface category equivalent to a component list, which other code uses to tell
+    whether a surface has glint. Raises if a different category is given.
+    """
+    if components is None:
+        return category
+    implied = (
+        "glint_model_surface" if "glint" in components else "multicomponent_surface"
+    )
+    if category not in (None, implied):
+        raise ValueError(
+            f"surface_category {category!r} contradicts components {components}, "
+            f"which correspond to {implied!r}"
+        )
+
+    return implied
 
 
 def statevector_mismatches(
@@ -164,6 +215,11 @@ class SubSurfaceConfig(BaseModel):
         description="Value of this class in the surface classification file",
         examples=[1],
     )
+    components: Optional[list[SurfaceComponentName]] = Field(
+        default=None,
+        description=COMPONENTS_DESCRIPTION,
+        examples=[["reflectance", "glint"]],
+    )
     statevector: Dict[str, StateVectorElementConfig] = Field(
         default_factory=dict,
         description=(
@@ -178,6 +234,13 @@ class SubSurfaceConfig(BaseModel):
             "Experimental: statevector elements added to the atmosphere for this class"
         ),
     )
+
+    _validate_components = field_validator("components")(validate_components)
+
+    @model_validator(mode="after")
+    def _check_category(self):
+        category_from_components(self.components, self.surface_category)
+        return self
 
     def statevector_mismatches(
         self, base: Dict[str, StateVectorElementConfig]
@@ -300,6 +363,11 @@ class SurfaceConfig(SectionModel):
         ],
     )
 
+    components: Optional[list[SurfaceComponentName]] = Field(
+        description=COMPONENTS_DESCRIPTION,
+        examples=[["reflectance"], ["reflectance", "glint"]],
+    )
+
     surface_class_file: Optional[FilePath] = Field(
         description=(
             "Path to surface classification file (ENVI format) for multi-surface mode"
@@ -376,6 +444,15 @@ class SurfaceConfig(SectionModel):
         examples=["data/refractive_index.txt"],
     )
 
+    _validate_components = field_validator("components")(validate_components)
+
+    @model_validator(mode="after")
+    def _set_category(self):
+        self.surface_category = category_from_components(
+            self.components, self.surface_category
+        )
+        return self
+
     def update_from_subconfig(self, subconfig: SubSurfaceConfig):
         """
         Overwrite fields from a per-class multi-surface sub-config.
@@ -423,6 +500,7 @@ class SurfaceConfig(SectionModel):
         -----
         Checks performed:
         - Outside multi-surface mode, surface_file and surface_category must be set
+        - With components, configured statevector elements must belong to one
         - Statevector elements (e.g. SURF_TEMP_K) configured for each surface
           file should match those stored in it; a mismatch is a warning, as the
           configured values are used. The base statevector applies to every
@@ -441,6 +519,16 @@ class SurfaceConfig(SectionModel):
 
         elements, names = self.statevector.get_elements()
         statevector = dict(zip(names, elements))
+
+        # In multi-surface mode the statevector is shared by surfaces that differ
+        if self.components and not self.Surfaces:
+            known = ["SKY_GLINT", "SUN_GLINT"] if "glint" in self.components else []
+            unused = [name for name in names if name not in known]
+            if unused:
+                errors.append(
+                    f"surface statevector elements {unused} don't belong to any of "
+                    f"the components {self.components}"
+                )
 
         mismatch = []
         if self.surface_file is not None:
