@@ -7,9 +7,22 @@ import numpy as np
 from isofit.core import units
 from isofit.core.common import PriorUpdate, eps, resample_spectrum
 from isofit.surface.components.base import SurfaceComponent
-from isofit.surface.surface_glint_model import (
-    DefaultSkyGlintPrior,
-    DefaultSunGlintPrior,
+from isofit.surface.surface import DefaultState
+
+DefaultSkyGlintPrior = DefaultState(
+    bounds=[0.0, 10.0],
+    scale=1.0,
+    prior_mean=0.65,
+    prior_sigma=0.2,
+    init=0.65,
+)
+
+DefaultSunGlintPrior = DefaultState(
+    bounds=[0.0, 10.0],
+    scale=1.0,
+    prior_mean=0.02,
+    prior_sigma=100.0,
+    init=4.0,
 )
 
 

@@ -1,8 +1,6 @@
 from isofit.surface.surface import Surface as BaseSurface
-from isofit.surface.surface_composite import CompositeSurface
-from isofit.surface.surface_glint_model import GlintModelSurface
+from isofit.surface.surface_composite import CATEGORIES, CompositeSurface
 from isofit.surface.surface_lut import LUTSurface
-from isofit.surface.surface_multicomp import MultiComponentSurface
 from isofit.surface.surface_thermal import ThermalSurface
 
 
@@ -20,19 +18,13 @@ def Surface(config):
     -------
     Surface Model
     """
-    if config.forward_model.surface.components:
-        return CompositeSurface(config)
-
     category = config.forward_model.surface.surface_category
 
-    if category == "surface":
+    if config.forward_model.surface.components or category in CATEGORIES:
+        return CompositeSurface(config)
+
+    elif category == "surface":
         return BaseSurface(config)
-
-    elif category == "multicomponent_surface":
-        return MultiComponentSurface(config)
-
-    elif category == "glint_model_surface":
-        return GlintModelSurface(config)
 
     elif category == "thermal_surface":
         return ThermalSurface(config)

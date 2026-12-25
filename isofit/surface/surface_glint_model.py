@@ -19,37 +19,32 @@
 #
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 from scipy.linalg import block_diag
 
 from isofit.core import units
 from isofit.core.common import eps, resample_spectrum, svd_inv_sqrt
 from isofit.data import env
-from isofit.surface.surface import DefaultState, PriorUpdate
+from isofit.surface.components.glint import DefaultSkyGlintPrior, DefaultSunGlintPrior
+from isofit.surface.surface import PriorUpdate
 from isofit.surface.surface_multicomp import MultiComponentSurface
-
-DefaultSkyGlintPrior = DefaultState(
-    bounds=[0.0, 10.0],
-    scale=1.0,
-    prior_mean=0.65,
-    prior_sigma=0.2,
-    init=0.65,
-)
-
-DefaultSunGlintPrior = DefaultState(
-    bounds=[0.0, 10.0],
-    scale=1.0,
-    prior_mean=0.02,
-    prior_sigma=100.0,
-    init=4.0,
-)
 
 
 class GlintModelSurface(MultiComponentSurface):
     """A model of the surface based on a collection of multivariate
-    Gaussians, extended with two surface glint terms (sun + sky glint)."""
+    Gaussians, extended with two surface glint terms (sun + sky glint).
+
+    Deprecated: configs now get a CompositeSurface with a glint component. Kept as
+    the reference that the component is tested against."""
 
     def __init__(self, full_config: Config):
+        warnings.warn(
+            "GlintModelSurface is deprecated, use CompositeSurface",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         super().__init__(full_config)
 
         config = full_config.forward_model.surface

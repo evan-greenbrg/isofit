@@ -98,9 +98,6 @@ class MultiComponentSurface(Surface):
         self.idx_lamb = np.arange(self.n_wl)
         self.n_state = len(self.statevec_names)
 
-        # Surface specific attributes. Can override in inheriting classes
-        self.full_glint = False
-
         # Cache some important computations
         self.Covs, self.Cinvs, self.mus = [], [], []
         self.Sa_inv_normalized, self.Sa_inv_sqrt_normalized = [], []

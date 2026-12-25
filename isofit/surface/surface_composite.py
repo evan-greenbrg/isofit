@@ -9,6 +9,12 @@ from isofit.core.common import PriorUpdate
 from isofit.surface.components import COMPONENTS
 from isofit.surface.surface import Rho, Surface
 
+# Components of the surface categories that this class replaces
+CATEGORIES = {
+    "multicomponent_surface": ["reflectance"],
+    "glint_model_surface": ["reflectance", "glint"],
+}
+
 
 class CompositeSurface(Surface):
     """Combines components into one surface state.
@@ -29,7 +35,10 @@ class CompositeSurface(Surface):
             full_config.forward_model.atmosphere.multipart_transmittance
         )
 
-        names = full_config.forward_model.surface.components
+        config = full_config.forward_model.surface
+        names = config.components or CATEGORIES[config.surface_category]
+        if "glint" in names and not self.multipart_transmittance:
+            raise ValueError("Surfaces with glint require multipart_transmittance")
         built = [COMPONENTS[name](self, full_config) for name in names]
         built.sort(key=lambda c: (c.name != "reflectance", c.statevec_names))
         self.components = {component.name: component for component in built}

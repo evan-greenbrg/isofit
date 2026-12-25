@@ -29,7 +29,7 @@ glint:
       terrain_style: flat
       statevector:
         # Glint priors (DefaultSkyGlintPrior / DefaultSunGlintPrior in
-        # surface_glint_model). SKY_GLINT near 0.65 (clear sky), SUN_GLINT small.
+        # surface/components/glint.py). SKY_GLINT near 0.65 (clear sky), SUN_GLINT small.
         SKY_GLINT:
           bounds: [0.0, 10.0]
           scale: 1.0
