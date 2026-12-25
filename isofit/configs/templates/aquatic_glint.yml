@@ -29,13 +29,13 @@ glint:
       terrain_style: flat
       statevector:
         # Glint priors (DefaultSkyGlintPrior / DefaultSunGlintPrior in
-        # surface_glint_model). SKY_GLINT ~ 1/pi, SUN_GLINT small.
+        # surface_glint_model). SKY_GLINT near 0.65 (clear sky), SUN_GLINT small.
         SKY_GLINT:
           bounds: [0.0, 10.0]
           scale: 1.0
-          init: 0.3183098861837907   # 1 / pi
-          prior_mean: 0.3183098861837907
-          prior_sigma: 100.0
+          init: 0.65
+          prior_mean: 0.65
+          prior_sigma: 0.2
         SUN_GLINT:
           bounds: [0.0, 10.0]
           scale: 1.0
