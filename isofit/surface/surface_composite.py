@@ -37,8 +37,8 @@ class CompositeSurface(Surface):
 
         config = full_config.forward_model.surface
         names = config.components or CATEGORIES[config.surface_category]
-        if "glint" in names and not self.multipart_transmittance:
-            raise ValueError("Surfaces with glint require multipart_transmittance")
+        if set(names) != {"reflectance"} and not self.multipart_transmittance:
+            raise ValueError(f"Components {names} require multipart_transmittance")
         built = [COMPONENTS[name](self, full_config) for name in names]
         built.sort(key=lambda c: (c.name != "reflectance", c.statevec_names))
         self.components = {component.name: component for component in built}
@@ -61,6 +61,7 @@ class CompositeSurface(Surface):
         self.owned = np.array(
             [[term in terms for terms in owned] for term in Rho._fields], dtype=float
         )
+        self.idx_background = np.flatnonzero(self.owned[2:].any(axis=0))
 
     def xa(self, x_surface, geom):
         """Prior mean."""
@@ -121,9 +122,8 @@ class CompositeSurface(Surface):
     def drdn_drho(self, rho, L_tot, s_alb, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif):
         """Derivative of radiance with respect to each of the Rho fields.
 
-        Re-reflection from nearby terrain also depends on rho.dif_dif and is left
-        out. Without a background reflectance its terms equal the target's, so
-        their derivatives are added to those.
+        Without a background reflectance its terms equal the target's, so their
+        derivatives are added to those. The forward model adds terrain re-reflection.
         """
         if not self.multipart_transmittance:
             zeros = np.zeros_like(L_tot)
@@ -186,8 +186,8 @@ class CompositeSurface(Surface):
     ):
         """Linear model of radiance for the AOE inner loop (Susiluoto, 2025).
 
-        Not a derivative: light trapped between surface and atmosphere is held
-        fixed at rho_dif_dif, and so is the background's own radiance.
+        Light trapped between surface and atmosphere is held fixed at rho_dif_dif.
+        Only the columns of elements that change the background are derivatives.
         """
         if rho_dif_dif is None:
             rho_dif_dif = geom.bg_rfl
@@ -199,8 +199,20 @@ class CompositeSurface(Surface):
             coefficients = [L_dir, L_dif + (L_dir + L_dif) * (1 / D - 1)]
         else:
             coefficients = [L_tot / D, np.zeros_like(L_tot)]
-        # The background terms
-        coefficients += [np.zeros_like(L_tot)] * 2
+        if len(self.idx_background):
+            rho = self.calc_rho(geom.x_surf_init, geom)
+            derivatives = self.drdn_drho(
+                rho=rho._replace(dir_dif=rho_dif_dif, dif_dif=rho_dif_dif),
+                L_tot=L_tot,
+                s_alb=s_alb,
+                L_dir_dir=L_dir_dir,
+                L_dir_dif=L_dir_dif,
+                L_dif_dir=L_dif_dir,
+                L_dif_dif=L_dif_dif,
+            )
+            coefficients += [derivatives[:, 2], derivatives[:, 3]]
+        else:
+            coefficients += [np.zeros_like(L_tot)] * 2
 
         # The derivatives don't depend on the state, since rho is linear in it
         drfl_dsurface = self.drfl_dsurface(np.array(self.init), geom)

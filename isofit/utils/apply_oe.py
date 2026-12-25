@@ -21,6 +21,7 @@ from isofit.atmosphere.atmosphere import modtran_water_upperbound_polynomials
 from isofit.core import isofit, units
 from isofit.core.common import envi_header
 from isofit.debug.resource_tracker import FileResources
+from isofit.surface.surface_composite import CATEGORIES
 from isofit.utils import analytical_line as ALAlg
 from isofit.utils import empirical_line as ELAlg
 from isofit.utils import (
@@ -111,6 +112,7 @@ def apply_oe(
     resources=False,
     retrieve_co2=False,
     use_background_rfl=False,
+    adjacency=False,
     eof_path=None,
     terrain_style="dem",
     pixel_heuristic_priors=[],
@@ -258,6 +260,9 @@ def apply_oe(
         Flag to retrieve CO2 in the state vector. Only available with emulator at the moment.
     use_background_rfl : bool, default=False
         Flag to calculate background reflectance based on presolve. Presolve must also be turned on.
+    adjacency : bool, default=False
+        Flag to retrieve ALPHA, a factor on the background reflectance, for every surface.
+        Requires use_background_rfl. Helps for dark targets in very bright surroundings.
     eof_path : str, default=None
         Add 1 or 2 Empirical Orthogonal Functions to the state vector.  File is a 1-2 column text file
         with one number per instrument channel.
@@ -335,6 +340,8 @@ def apply_oe(
         raise ValueError(
             "ApplyOE must use multi-part transmittance to enable heterogeneous background reflectance."
         )
+    if adjacency and not use_background_rfl:
+        raise ValueError("--adjacency requires --use_background_rfl")
 
     # Load in water column upper bound polynomials
     modtran_polynomials_dict = modtran_water_upperbound_polynomials()
@@ -560,6 +567,10 @@ def apply_oe(
 
         paths.surface_working_paths[key] = surface_working_path
 
+    unsupported = set(paths.surface_working_paths) - set(CATEGORIES)
+    if adjacency and unsupported:
+        raise ValueError(f"--adjacency doesn't support {sorted(unsupported)}")
+
     (
         mean_latitude,
         mean_longitude,
@@ -713,6 +724,7 @@ def apply_oe(
         "terrain_style": terrain_style,
         "pixel_heuristic_priors": pixel_heuristic_priors,
         "use_background_rfl": use_background_rfl,
+        "adjacency": adjacency,
         "elevation_km": mean_elevation_km,
         "libradtran_band_model": libradtran_band_model,
     }
@@ -1055,6 +1067,7 @@ def apply_oe(
 @click.option("-r", "--resources", is_flag=True, default=False)
 @click.option("--retrieve_co2", is_flag=True, default=False)
 @click.option("--use_background_rfl", is_flag=True, default=False)
+@click.option("--adjacency", is_flag=True, default=False)
 @click.option("--eof_path", default=None)
 @click.option("--terrain_style", default="dem", type=click.Choice(["dem", "flat"]))
 @click.option(

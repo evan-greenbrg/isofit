@@ -124,7 +124,7 @@ class Config(SectionModel):
         -----
         The following inter-field validations are performed:
         - Simulation mode requires input.reflectance_file to be set
-        - Surfaces with glint require multipart_transmittance
+        - Surfaces with glint or adjacency require multipart_transmittance
         - The surface checks of :meth:`SurfaceConfig.get_config_issues`, which
           read the surface model files
         """
@@ -147,18 +147,18 @@ class Config(SectionModel):
                 "input.reflectance_file must be set"
             )
 
-        # 2. Glint needs direct and diffuse light separately
+        # 2. Glint and adjacency need direct and diffuse light separately
         surface = self.forward_model.surface
         atmosphere = self.forward_model.atmosphere
         if surface is not None and atmosphere is not None:
-            categories = [surface.surface_category]
-            categories += [sub.surface_category for sub in surface.Surfaces.values()]
-            if (
-                "glint_model_surface" in categories
-                and not atmosphere.multipart_transmittance
+            surfaces = [surface, *surface.Surfaces.values()]
+            if not atmosphere.multipart_transmittance and any(
+                s.surface_category == "glint_model_surface"
+                or "adjacency" in (s.components or [])
+                for s in surfaces
             ):
                 errors.append(
-                    "Surfaces with glint require "
+                    "Surfaces with glint or adjacency require "
                     "forward_model.atmosphere.multipart_transmittance"
                 )
 

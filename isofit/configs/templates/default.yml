@@ -66,6 +66,7 @@ default:
         SURF_TEMP_K: null
         SKY_GLINT: null
         SUN_GLINT: null
+        ALPHA: null
 
     atmosphere:
       # Defaults to a prebuilt LUT so no RT code is required; the engine

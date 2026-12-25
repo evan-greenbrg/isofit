@@ -35,11 +35,19 @@ SurfaceCategory = Literal[
     "lut_surface",
 ]
 
-SurfaceComponentName = Literal["reflectance", "glint"]
+SurfaceComponentName = Literal["reflectance", "glint", "adjacency"]
+
+# Statevector elements of each component, besides reflectance itself
+COMPONENT_ELEMENTS = {
+    "reflectance": [],
+    "glint": ["SKY_GLINT", "SUN_GLINT"],
+    "adjacency": ["ALPHA"],
+}
 
 COMPONENTS_DESCRIPTION = (
     "Parts of the surface state, in any order. 'reflectance' is required, and 'glint' "
-    "adds sun and sky glint. When set, the surface is assembled from these instead of "
+    "adds sun and sky glint. 'adjacency' scales the background reflectance and needs "
+    "use_background_rfl. When set, the surface is assembled from these instead of "
     "the class named by surface_category"
 )
 
@@ -179,6 +187,9 @@ class SurfaceStateVectorConfig(StateVectorConfig):
             "Sun glint parameter for modeling specular reflection of direct solar "
             "radiance from water surfaces"
         )
+    )
+    ALPHA: Optional[StateVectorElementConfig] = Field(
+        description="Factor on the background reflectance, for adjacency effects"
     )
 
 
@@ -500,6 +511,7 @@ class SurfaceConfig(SectionModel):
         -----
         Checks performed:
         - Outside multi-surface mode, surface_file and surface_category must be set
+        - The adjacency component requires use_background_rfl
         - With components, configured statevector elements must belong to one
         - Statevector elements (e.g. SURF_TEMP_K) configured for each surface
           file should match those stored in it; a mismatch is a warning, as the
@@ -520,9 +532,24 @@ class SurfaceConfig(SectionModel):
         elements, names = self.statevector.get_elements()
         statevector = dict(zip(names, elements))
 
+        # A sub-surface's own use_background_rfl overrides the shared one
+        surfaces = [(self.components, self.use_background_rfl)]
+        surfaces += [
+            (
+                sub.components,
+                getattr(sub, "use_background_rfl", self.use_background_rfl),
+            )
+            for sub in self.Surfaces.values()
+        ]
+        if any(
+            "adjacency" in (components or []) and not background
+            for components, background in surfaces
+        ):
+            errors.append("The adjacency component requires use_background_rfl")
+
         # In multi-surface mode the statevector is shared by surfaces that differ
         if self.components and not self.Surfaces:
-            known = ["SKY_GLINT", "SUN_GLINT"] if "glint" in self.components else []
+            known = [e for c in self.components for e in COMPONENT_ELEMENTS[c]]
             unused = [name for name in names if name not in known]
             if unused:
                 errors.append(

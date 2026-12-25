@@ -100,6 +100,9 @@ class Surface:
 
         self.use_background_rfl = config.use_background_rfl
 
+        # State elements that change the background's reflectance
+        self.idx_background = np.array([], dtype=int)
+
     def resample_reflectance(self):
         """Make sure model wavelengths align with the wavelength file."""
 
