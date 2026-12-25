@@ -306,16 +306,18 @@ class GlintModelSurface(MultiComponentSurface):
 
         return drfl
 
-    def drdn_dglint(self, L_tot, drdn_dgdd, s_alb, rho_dif_dir):
+    def drdn_dglint(self, drdn_drfl, L_dir_dir, L_dir_dif):
         """Derivative of radiance with respect to
-        the direct and diffuse glint terms"""
-        drdn_dgdsf = (L_tot / ((1.0 - (s_alb * rho_dif_dir)) ** 2)) - drdn_dgdd
+        the direct and diffuse glint terms. Without a background
+        reflectance, the background has the same glint as the target."""
+        drdn_dgdd = L_dir_dir if self.use_background_rfl else L_dir_dir + L_dir_dif
+        drdn_dgdsf = drdn_drfl - drdn_dgdd
 
         return drdn_dgdd, drdn_dgdsf
 
     def drdn_dsurface(
         self,
-        rho_dif_dir,
+        rho_dif_dif,
         drfl_dsurface,
         dLs_dsurface,
         s_alb,
@@ -335,7 +337,7 @@ class GlintModelSurface(MultiComponentSurface):
         drdn_drfl = self.drdn_drfl(
             L_tot,
             s_alb,
-            rho_dif_dir,
+            rho_dif_dif,
             L_dir_dir=L_dir_dir,
             L_dir_dif=L_dir_dif,
             L_dif_dir=L_dif_dir,
@@ -347,10 +349,9 @@ class GlintModelSurface(MultiComponentSurface):
 
         # Glint derivatives
         drdn_dgdd, drdn_dgdsf = self.drdn_dglint(
-            L_tot=L_tot,
-            drdn_dgdd=(L_dir_dir + L_dir_dif),
-            s_alb=s_alb,
-            rho_dif_dir=rho_dif_dir,
+            drdn_drfl=drdn_drfl,
+            L_dir_dir=L_dir_dir,
+            L_dir_dif=L_dir_dif,
         )
 
         # Store the glint derivatives as last two rows in drdn_drfl
@@ -404,15 +405,20 @@ class GlintModelSurface(MultiComponentSurface):
         # NOTE: The order of ep and gam respectively is important
         # It must match the alphabeitcal order of the glint terms
 
-        # Diffuse portion
-        ep = L_dif_dir * rho_ls
-        # If you ignore multi-scattering
-        # ep = (L_dif_dir + L_dif_dif) * rho_ls
+        # Without a background reflectance, the background has the same glint
+        L_dir, L_dif = L_dir_dir, L_dif_dir
+        if not self.use_background_rfl:
+            L_dir = L_dir + L_dir_dif
+            L_dif = L_dif + L_dif_dif
+
+        # Diffuse portion, including light trapped between surface and atmosphere
+        trapped = s_alb * rho_dif_dif / (1 - s_alb * rho_dif_dif)
+        ep = (L_dif + (L_dir + L_dif) * trapped) * rho_ls
         ep = np.reshape(ep, (len(ep), 1))
         H = np.append(H, ep, axis=1)
 
         # Direct portion
-        gam = L_dir_dir * rho_ls
+        gam = L_dir * rho_ls
         gam = np.reshape(gam, (len(gam), 1))
         H = np.append(H, gam, axis=1)
 

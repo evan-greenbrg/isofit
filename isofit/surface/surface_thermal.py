@@ -146,7 +146,7 @@ class ThermalSurface(MultiComponentSurface):
 
     def drdn_dsurface(
         self,
-        rho_dif_dir,
+        rho_dif_dif,
         drfl_dsurface,
         dLs_dsurface,
         s_alb,
@@ -167,7 +167,7 @@ class ThermalSurface(MultiComponentSurface):
         drdn_drfl = self.drdn_drfl(
             L_tot,
             s_alb,
-            rho_dif_dir,
+            rho_dif_dif,
             L_dir_dir=L_dir_dir,
             L_dir_dif=L_dir_dif,
             L_dif_dir=L_dif_dir,

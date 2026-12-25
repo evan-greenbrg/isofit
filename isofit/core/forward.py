@@ -403,8 +403,7 @@ class ForwardModel:
             geom: Geometry object for the current observation.
             rho_dif_dif: Apparent surface reflectance for
                 hemispherical-hemispherical photon paths.
-                Included here to incorporate surface-atm coupling
-                following Eq. 11 of Guanter et al., 2009.
+                Only used for re-reflection from nearby terrain.
 
         Returns:
             r: LUT sample dictionary of shared atmosphere quantities.
@@ -517,15 +516,9 @@ class ForwardModel:
         L_dir_dif *= t
         L_dif_dif *= t
 
-        # Apply equation 11
-        # If no rho_dif_dif passed eq_11_term -> 1
-        eq_11_term = 1 - (r["sphalb"] * rho_dif_dif)
-
-        # This seems like it's out of order, but it's not.  calc_rdn needs L_tot to *not* have
-        # the eq_11_term adjustment in play to avoid double counting
+        # calc_rdn adds the light trapped between surface and atmosphere, so
+        # none of these terms include it
         L_tot = L_dir_dir + L_dif_dir + L_dir_dif + L_dif_dif
-        L_dif_dir /= eq_11_term
-        L_dif_dif /= eq_11_term
 
         return L_tot, L_dir_dir, L_dif_dir, L_dir_dif, L_dif_dif
 
@@ -554,14 +547,6 @@ class ForwardModel:
 
         # Atmospheric spherical albedo
         s_alb = r["sphalb"]
-        atm_surface_scattering = s_alb * rho_dif_dif
-
-        # Special case: 1-component model
-        if not self.atmosphere.multipart_transmittance:
-            # we assume rho_dir_dir = rho_dif_dir = rho_dir_dif = rho_dif_dif
-            rho_dif_dif = rho_dir_dir
-            # eliminate spherical albedo and one reflectance term from numerator if using 1-component model
-            atm_surface_scattering = 1
 
         # Thermal transmittance
         L_up = Ls * self.atmosphere.get_upward_transm(r=r, geom=geom)
@@ -596,27 +581,36 @@ class ForwardModel:
         # L_atm + (L_tot * rho_dir_dir) / (1 - S * rho_dir_dir) + L_up,
         # with L_tot being the total radiance (downward * upward, direct + diffuse).
 
+        # Special case: 1-component model
+        if not self.atmosphere.multipart_transmittance:
+            return L_atm + (L_tot * rho_dir_dir) / (1 - s_alb * rho_dir_dir) + L_up
+
+        # Light trapped between surface and atmosphere builds up over the whole
+        # environment (rho_dif_dif) and reaches the surface as diffuse light. Its last
+        # reflection is off the target if it then goes straight to the sensor.
+        trapped = s_alb * rho_dif_dif / (1 - s_alb * rho_dif_dif)
+
         # TOA radiance model
-        ret = (
+        return (
             L_atm
             + L_dir_dir * rho_dir_dir
             + L_dif_dir * rho_dif_dir
+            + (L_dir_dir + L_dif_dir) * trapped * rho_dif_dir
             + L_dir_dif * rho_dir_dif
             + L_dif_dif * rho_dif_dif
-            + (L_tot * atm_surface_scattering * rho_dif_dif) / (1 - s_alb * rho_dif_dif)
+            + (L_dir_dif + L_dif_dif) * trapped * rho_dif_dif
             + L_up
         )
-
-        return ret
 
     def calc_rdn_bgrfl_heterogeneous(
         self, rho_dir_dif, rho_dif_dif, L_dir_dif, L_dif_dif, L_tot, s_alb
     ):
-        """TOA radiance that is a function of the heterogeneous background reflectance (used in AOE)."""
+        """TOA radiance from the background reflectance alone, heterogeneous case (used in AOE)."""
+        trapped = s_alb * rho_dif_dif / (1 - s_alb * rho_dif_dif)
         return (
             (L_dir_dif * rho_dir_dif)
             + (L_dif_dif * rho_dif_dif)
-            + (L_tot * (s_alb * rho_dif_dif) * rho_dif_dif) / (1 - s_alb * rho_dif_dif)
+            + (L_dir_dif + L_dif_dif) * trapped * rho_dif_dif
         )
 
     def calc_rdn_bgrfl_homogeneous(
@@ -742,7 +736,7 @@ class ForwardModel:
         # To get the derivative w.r.t. Surface
         # ToDo: Move this to ForwardModel as well?
         drdn_dsurface = self.surface.drdn_dsurface(
-            rho_dif_dir=rho_dif_dir_hi,
+            rho_dif_dif=rho_dif_dif_hi,
             drfl_dsurface=drfl_dsurface_hi,
             dLs_dsurface=dLs_dsurface_hi,
             s_alb=r["sphalb"],

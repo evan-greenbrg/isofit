@@ -132,7 +132,7 @@ class AdjacentModelSurface(MultiComponentSurface):
 
     def drdn_dsurface(
         self,
-        rho_dif_dir,
+        rho_dif_dif,
         drfl_dsurface,
         dLs_dsurface,
         s_alb,
@@ -147,7 +147,7 @@ class AdjacentModelSurface(MultiComponentSurface):
         drdn_drfl = self.drdn_drfl(
             L_tot,
             s_alb,
-            rho_dif_dir,
+            rho_dif_dif,
             L_dir_dir=L_dir_dir,
             L_dir_dif=L_dir_dif,
             L_dif_dir=L_dif_dir,
@@ -158,7 +158,7 @@ class AdjacentModelSurface(MultiComponentSurface):
         )
 
         dalpha = self.drdn_dadjacency(
-            L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif, s_alb, rho_dif_dir
+            L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif, s_alb, rho_dif_dif
         )
 
         drdn_dsurface[:, self.alpha_ind] = dalpha * drfl_dsurface[:, self.alpha_ind]
