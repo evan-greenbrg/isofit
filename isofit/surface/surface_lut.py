@@ -77,10 +77,10 @@ class LUTSurface(Surface):
 
         # Cache some important computations
         Cov = np.diag(self.sigma**2)
-        Cov_normalized = Cov / np.mean(np.diag(Cov))
-        self.Sa_inv_normalized, self.Sa_inv_sqrt_normalized = svd_inv_sqrt(
-            Cov_normalized
-        )
+        Cov_scale = np.mean(np.diag(Cov))
+        Cinv, Cinv_sqrt = svd_inv_sqrt(Cov / Cov_scale)
+        self.Sa_inv = Cinv / Cov_scale
+        self.Sa_inv_sqrt = Cinv_sqrt / np.sqrt(Cov_scale)
 
         # build the interpolator
         self.itp = VectorInterpolator(self.lut_grid, self.data)
@@ -111,7 +111,7 @@ class LUTSurface(Surface):
         variance = pow(self.sigma, 2)
         Sa_unnormalized = np.diag(variance)
 
-        return Sa_unnormalized, self.Sa_inv_normalized, self.Sa_inv_sqrt_normalized
+        return Sa_unnormalized, self.Sa_inv, self.Sa_inv_sqrt
 
     def Sb(self):
         """Uncertainty due to unmodeled variables."""
@@ -274,6 +274,7 @@ class LUTSurface(Surface):
         self,
         L_tot,
         geom,
+        rho_dif_dif=None,
         s_alb=None,
         L_dir_dir=None,
         L_dir_dif=None,
