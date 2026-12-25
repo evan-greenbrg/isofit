@@ -51,7 +51,7 @@ class AdjacentModelSurface(MultiComponentSurface):
 
         config = full_config.forward_model.surface
 
-        self.statevec_names.extend(["ALPHA", "BETA"])
+        self.statevec_names.extend(["ALPHA"])
         self.adjacent_ind = len(self.statevec_names) - 2
         self.alpha_ind = self.adjacent_ind
         self.beta_ind = self.adjacent_ind + 1
@@ -63,29 +63,23 @@ class AdjacentModelSurface(MultiComponentSurface):
         self.init.extend(
             [
                 config.statevector.ALPHA.get("init"),
-                config.statevector.BETA.get("init"),
             ]
         )
 
         self.scale.extend(
             [
                 config.statevector.ALPHA.get("scale"),
-                config.statevector.BETA.get("scale"),
             ]
         )
 
         self.bounds.extend(
             [
                 config.statevector.ALPHA.get("bounds"),
-                config.statevector.BETA.get("bounds"),
             ]
         )
 
         self.alpha_mean = config.statevector.ALPHA.get("prior_mean")
         self.alpha_sigma = (config.statevector.ALPHA.get("prior_sigma")) ** 2
-
-        self.beta_mean = config.statevector.BETA.get("prior_mean")
-        self.beta_sigma = (config.statevector.BETA.get("prior_sigma")) ** 2
 
         # Compute and and cache normalized Sa inversions for glint case
         Cov = np.array([[self.alpha_sigma, 0], [0, self.beta_sigma]])
@@ -106,13 +100,11 @@ class AdjacentModelSurface(MultiComponentSurface):
 
         self.drdn_drfl = self.drdn_drfl_heterogeneous_bgrfl
         self.evaluate_theta = self.evaluate_theta_heterogeneous_bgrfl
-        self.surface.use_background_rfl = False
 
     def update_heuristic_prior_means(self, x_surface, geom):
         """Update the sun glint prior to match initial guess (x_surface"""
         mu = MultiComponentSurface.update_heuristic_prior_means(self, x_surface, geom)
         mu[self.alpha_ind] = self.alpha_mean
-        mu[self.beta_ind] = self.beta_mean
 
         return mu
 
@@ -120,7 +112,6 @@ class AdjacentModelSurface(MultiComponentSurface):
         """Mean of prior distribution, calculated at state x."""
         mu = MultiComponentSurface.xa(self, x_surface, geom)
         mu[self.alpha_ind] = self.alpha_mean
-        mu[self.beta_ind] = self.beta_mean
 
         return mu
 
@@ -133,7 +124,6 @@ class AdjacentModelSurface(MultiComponentSurface):
             MultiComponentSurface.Sa(self, x_surface, geom)
         )
         Sa_unnormalized[self.alpha_ind, self.alpha_ind] = self.alpha_sigma
-        Sa_unnormalized[self.beta_ind, self.beta_ind] = self.beta_sigma
 
         # Append normalized Sa inv and sqrt from glint model
         Sa_inv_normalized = block_diag(Sa_inv_normalized, self.Sa_inv_glint)
@@ -170,12 +160,11 @@ class AdjacentModelSurface(MultiComponentSurface):
             drdn_drfl[:, np.newaxis], drfl_dsurface[:, : self.n_wl]
         )
 
-        dalpha, dbeta = self.drdn_dadjacency(
+        dalpha = self.drdn_dadjacency(
             L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif, s_alb, rho_dif_dir
         )
 
         drdn_dsurface[:, self.alpha_ind] = dalpha * drfl_dsurface[:, self.alpha_ind]
-        drdn_dsurface[:, self.beta_ind] = dbeta * drfl_dsurface[:, self.beta_ind]
 
         # Get the derivative w.r.t. surface emission
         drdn_dLs = np.multiply(self.drdn_dLs(t_total_up)[:, np.newaxis], dLs_dsurface)
@@ -185,13 +174,16 @@ class AdjacentModelSurface(MultiComponentSurface):
     def drdn_dadjacency(
         self, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif, s_alb, rho_bg
     ):
-        dalpha = L_dir_dif * rho_bg
-        dbeta = (L_dif_dif * rho_bg) + (
-            ((L_dir_dir + L_dif_dir + L_dif_dir + L_dif_dif) * s_alb * (rho_bg**2))
-            / (1 - (s_alb * rho_bg))
+        dalpha = (
+            (L_dir_dif * rho_bg)
+            + (L_dif_dif * rho_bg)
+            + (
+                ((L_dir_dir + L_dif_dir + L_dif_dir + L_dif_dif) * s_alb * (rho_bg**2))
+                / (1 - (s_alb * rho_bg))
+            )
         )
 
-        return dalpha, dbeta
+        return dalpha
 
     def analytical_model(
         self,
@@ -225,16 +217,11 @@ class AdjacentModelSurface(MultiComponentSurface):
             L_dif_dif,
         )
 
-        # NOTE: The order of ep and gam respectively is important
-        # It must match the alphabeitcal order of the staevector terms
-        ep, gam = self.drdn_dadjacency(
+        ep = self.drdn_dadjacency(
             L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif, s_alb, rho_dif_dif
         )
 
         ep = np.reshape(ep, (len(ep), 1))
         H = np.append(H, ep, axis=1)
-
-        gam = np.reshape(gam, (len(gam), 1))
-        H = np.append(H, gam, axis=1)
 
         return H
