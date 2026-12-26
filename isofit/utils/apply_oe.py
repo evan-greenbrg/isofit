@@ -119,6 +119,7 @@ def apply_oe(
     pixel_heuristic_priors=[],
     datestr=None,
     libradtran_band_model=None,
+    min_class_size=100,
 ):
     """
     Applies OE over a flightline using an atmospheric radiative transfer engine. This executes
@@ -284,6 +285,10 @@ def apply_oe(
         for all other sensors.
     libradtran_band_model: str, default=None
         Provide a band model override to the libradtran atmospheric radiative transfer model.
+    min_class_size: int, default=100
+        Only used with classify_multisurface. Connected patches of one surface class with
+        fewer pixels than this are absorbed by the surrounding class. Lower it to keep
+        small features, such as lakes in coarse imagery.
 
     References
     ----------
@@ -672,6 +677,7 @@ def apply_oe(
             wavelength_file=paths.wavelength_path,
             logfile=log_file,
             clean=True,
+            thresh=min_class_size,
         )
 
     logging.debug("Radiance working path:")
@@ -1108,6 +1114,7 @@ def apply_oe(
     is_flag=True,
 )
 @click.option("--libradtran_band_model", default=None)
+@click.option("--min_class_size", default=100, type=click.IntRange(min=1))
 @click.option("--profile")
 def cli(debug_args, profile, **kwargs):
     if debug_args:
