@@ -8,7 +8,7 @@ from isofit.surface.components.base import SurfaceComponent
 from isofit.surface.surface import DefaultState
 
 DefaultAlphaPrior = DefaultState(
-    bounds=[0.5, 1.5],
+    bounds=[0.0, 1.5],
     scale=1.0,
     prior_mean=1.0,
     prior_sigma=0.1,
