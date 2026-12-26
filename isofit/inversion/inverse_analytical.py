@@ -18,11 +18,11 @@
 # Author: David R Thompson, david.r.thompson@jpl.nasa.gov
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 from scipy.linalg.blas import dsymv
 from scipy.linalg.lapack import dpotrf, dpotri
-
-from isofit.core.common import eps
 
 
 def map_solve(L, P, prprod, Sa_inv, y, iv_idx):
@@ -49,84 +49,64 @@ def map_solve_constrained(
     y: np.ndarray,
     prprod: np.ndarray,
     bounds: np.ndarray,
-    n_max_fixed: int,
-    chunk_n: int = -1,
+    max_iter: int = 200,
+    max_stalled: int = 10,
+    tol: float = 1e-6,
 ):
-    """More complex solver that iteratively enforces bounds on AOE solutions.
-    It does this by "freezing" the index of the n-"greatest" bounds violation.
-    It uses a for loop to deal with the covariance constraint between statevector elements.
+    """MAP solution within bounds, by block principal pivoting.
+
+    Elements outside their bounds are pinned to them, and pinned elements are
+    released if that improves the fit, until neither applies. If this stops making
+    progress, elements change one at a time, which can't cycle. tol is in units of
+    each element's conditional standard deviation.
     """
     n = len(iv_idx)
-    fixed_set = np.zeros((n, 2), dtype=bool)
-    free_mask = np.min(~fixed_set, axis=1)
-    y_constrained = y.copy()
-    Py = dsymv(1, P, y_constrained)
-    P_tilde_0 = (L.T @ P) @ L
-    for _ in range(n_max_fixed + 1):
-        iv_free = iv_idx[free_mask]
-        L_free = L[:, free_mask]
-        free_local = np.where(free_mask)[0]
+    low, high = bounds.T
+    M = (L.T @ P) @ L + Sa_inv[np.ix_(iv_idx, iv_idx)]
+    b = L.T @ (P @ y) + prprod[iv_idx]
+    scale = np.sqrt(np.diag(M))
 
-        # Don't need to recompute every iter. Can just slice.
-        P_tilde = P_tilde_0[np.ix_(free_local, free_local)]
-        P_rcond = Sa_inv[np.ix_(iv_free, iv_free)] + P_tilde
-        LI = dpotrf(P_rcond)[0]
-        C_free = dpotri(LI)[0]
+    # -1 pinned to the lower bound, 1 to the upper bound, 0 free
+    side = np.zeros(n, dtype=int)
+    fewest, stalled = n + 1, 0
+    for _ in range(max_iter):
+        free = side == 0
+        xk = np.where(side < 0, low, high)
+        C_free = np.zeros((0, 0))
+        if free.any():
+            C_free = dpotri(dpotrf(M[np.ix_(free, free)])[0])[0]
+            rhs = b[free] - M[np.ix_(free, ~free)] @ xk[~free]
+            xk[free] = dsymv(1, C_free, rhs)
 
-        xk_free = dsymv(
-            1,
-            C_free,
-            (L_free.T @ Py + prprod[iv_free]),
-        )
-
-        # Reconstruct full solution
-        xk = np.zeros(n)
-        xk[free_mask] = xk_free
-        xk[~free_mask] = bounds[fixed_set]
-
-        # Bounds check
-        violations = np.zeros((n, 2), dtype=bool)
-        violations[xk < bounds[:, 0], 0] = True
-        violations[xk > bounds[:, 1], 1] = True
-
-        # Found solution
-        if not np.any(violations):
+        # Positive where the cost falls as the element decreases
+        gradient = (M @ xk - b) / scale
+        too_low = free & ((low - xk) * scale > tol)
+        too_high = free & ((xk - high) * scale > tol)
+        release = ((side < 0) & (gradient < -tol)) | ((side > 0) & (gradient > tol))
+        change = np.where(too_low | too_high | release)[0]
+        if not len(change):
             break
 
-        # Replace the n-worst offenders
-        violation_magnitudes = violations * np.concatenate(
-            [
-                ((bounds[:, 0] - xk) / (bounds[:, 0] + eps) ** 2)[..., None],
-                ((xk - bounds[:, 1]) / (bounds[:, 1] + eps) ** 2)[..., None],
-            ],
-            axis=1,
-        )
-
-        n_violations = np.sum(violation_magnitudes > 0)
-        if chunk_n == -1 or chunk_n >= n_violations:
-            worst = np.where(violation_magnitudes > 0)
+        if len(change) < fewest:
+            fewest, stalled = len(change), 0
         else:
-            worst = np.unravel_index(
-                np.argpartition(violation_magnitudes.ravel(), -chunk_n)[-chunk_n:],
-                violations.shape,
-            )
-        fixed_set[worst[0], worst[1]] = True
-        free_mask = ~np.any(fixed_set, axis=1)
-
-        # Subtract active (fixed) variable contributions from y
-        delta = L[:, worst[0]] @ bounds[worst[0], worst[1]]
-        y_constrained -= delta
-        Py = dsymv(1, P, y_constrained, lower=1)
+            stalled += 1
+            if stalled > max_stalled:
+                change = change[-1:]
+        new_side = too_high.astype(int) - too_low.astype(int)
+        side[change] = new_side[change]
+    else:
+        logging.warning("Bounded solution did not converge, clipping to the bounds")
 
     C_rcond = np.zeros((n, n))
-    C_rcond[np.ix_(free_mask, free_mask)] = C_free
+    C_rcond[np.ix_(free, free)] = C_free
     # Set the posterior uncertainty to prior variance in the fixed cases
-    fixed_mask = ~free_mask
+    fixed_mask = ~free
     C_rcond[fixed_mask, fixed_mask] = (
         1.0 / Sa_inv[iv_idx[fixed_mask], iv_idx[fixed_mask]]
     )
 
-    return xk, C_rcond, fixed_mask
+    return np.clip(xk, low, high), C_rcond, fixed_mask
 
 
 def invert_analytical(
@@ -258,7 +238,7 @@ def invert_analytical(
 
         if enforce_bounds:
             xk, C_rcond, _ = map_solve_constrained(
-                L, iv_idx, Sa_inv, P, y, prprod, bounds, len(iv_idx) - 1, 2
+                L, iv_idx, Sa_inv, P, y, prprod, bounds
             )
         else:
             xk, C_rcond = map_solve(L, P, prprod, Sa_inv, y, iv_idx)
