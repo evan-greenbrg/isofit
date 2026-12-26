@@ -29,13 +29,13 @@ glint:
       terrain_style: flat
       statevector:
         # Glint priors (DefaultSkyGlintPrior / DefaultSunGlintPrior in
-        # surface/components/glint.py). SKY_GLINT weakly constrained around 0, SUN_GLINT small.
+        # surface/components/glint.py). SKY_GLINT held near 0, SUN_GLINT small.
         SKY_GLINT:
           bounds: [-1.0, 1.0]
           scale: 1.0
           init: 0.0
           prior_mean: 0.0
-          prior_sigma: 10.0
+          prior_sigma: 0.1
         SUN_GLINT:
           bounds: [0.0, 10.0]
           scale: 1.0

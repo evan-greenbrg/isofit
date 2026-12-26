@@ -13,7 +13,7 @@ DefaultSkyGlintPrior = DefaultState(
     bounds=[-1.0, 1.0],
     scale=1.0,
     prior_mean=0.0,
-    prior_sigma=10.0,
+    prior_sigma=0.1,
     init=0.0,
 )
 
