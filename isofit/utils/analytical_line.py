@@ -616,6 +616,7 @@ class Worker(object):
                 np.copy(x0),
                 sub_state,
                 num_iter=self.num_iter,
+                enforce_bounds=True,
             )
             state_est = states[-1]
 
