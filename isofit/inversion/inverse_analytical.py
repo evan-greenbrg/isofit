@@ -253,6 +253,8 @@ def invert_analytical(
 
         C = dpotrf(Seps, 1)[0]
         P = dpotri(C, 1)[0]
+        # dpotri only fills the lower triangle
+        P = np.tril(P) + np.tril(P, -1).T
 
         if enforce_bounds:
             xk, C_rcond, _ = map_solve_constrained(
