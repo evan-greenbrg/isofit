@@ -104,7 +104,10 @@ Note that the surface model is normalized with the Euclidean norm. In the top-le
 
 A surface can also be given as a list of components, in any order. `"reflectance"` is required, and `"glint"` adds sun and sky glint over water.
 The categories `multicomponent_surface` and `glint_model_surface` stand for `["reflectance"]` and `["reflectance", "glint"]`.
-Glint needs `multipart_transmittance` to be on in the `atmosphere` section.
+`"adjacency"` adds `ALPHA`, a factor on the background reflectance. It helps for dark targets in very bright surroundings, such as vegetation in snow,
+and needs `use_background_rfl` and a background reflectance file. Elsewhere it is mostly indistinguishable from aerosol.
+In `apply_oe`, `--adjacency` adds it to every surface, and needs `--use_background_rfl`.
+Glint and adjacency need `multipart_transmittance` to be on in the `atmosphere` section.
 
 ```json
 "surface": {

@@ -37,8 +37,8 @@ class CompositeSurface(Surface):
 
         config = full_config.forward_model.surface
         names = config.components or CATEGORIES[config.surface_category]
-        if "glint" in names and not self.multipart_transmittance:
-            raise ValueError("Surfaces with glint require multipart_transmittance")
+        if set(names) != {"reflectance"} and not self.multipart_transmittance:
+            raise ValueError(f"Components {names} require multipart_transmittance")
         built = [COMPONENTS[name](self, full_config) for name in names]
         built.sort(key=lambda c: (c.name != "reflectance", c.statevec_names))
         self.components = {component.name: component for component in built}
@@ -57,15 +57,22 @@ class CompositeSurface(Surface):
         self.idx_surface = np.arange(self.n_state)
         self.idx_lamb = self.components["reflectance"].idx
         self.analytical_iv_idx = np.arange(self.n_state)
-        # Which light an element of the target reflects: all of it, only direct or
-        # only diffuse. One row for each of these, one column per state element
+        # What an element changes: the target's reflectance of all light, of direct or
+        # of diffuse light, or the background's reflectance. One row for each of these,
+        # one column per state element
         self.reflects = np.array(
             [
                 [terms == light for terms in owned]
-                for light in [("dir_dir", "dif_dir"), ("dir_dir",), ("dif_dir",)]
+                for light in [
+                    ("dir_dir", "dif_dir"),
+                    ("dir_dir",),
+                    ("dif_dir",),
+                    ("dir_dif", "dif_dif"),
+                ]
             ],
             dtype=float,
         )
+        self.idx_background = np.flatnonzero(self.reflects[3])
 
     def xa(self, x_surface, geom):
         """Prior mean."""
@@ -129,14 +136,31 @@ class CompositeSurface(Surface):
         homogeneous = L_tot / (1 - s_alb * rho.dif_dir) ** 2
         if not self.multipart_transmittance:
             zeros = np.zeros_like(L_tot)
-            return np.stack([homogeneous, zeros, zeros], axis=1)
+            return [homogeneous, zeros, zeros]
 
         reflectance = homogeneous
         if self.use_background_rfl:
             reflectance = L_dir_dir + L_dif_dir / (1 - s_alb * rho.dif_dir)
         direct = L_dir_dir + L_dir_dif
 
-        return np.stack([reflectance, direct, homogeneous - direct], axis=1)
+        return [reflectance, direct, homogeneous - direct]
+
+    def drdn_background(self, rho, L_tot, s_alb, L_dir_dif, L_dif_dir, L_dif_dif):
+        """Derivative of radiance with respect to the background's reflectance.
+
+        L_dif_dir and L_dif_dif are already divided by D, which depends on the
+        background too. The forward model adds terrain re-reflection.
+        """
+        if not len(self.idx_background):
+            return np.zeros_like(L_tot)
+        D = 1 - s_alb * rho.dif_dif
+
+        return (
+            L_dir_dif
+            + L_dif_dif / D
+            + L_dif_dir * rho.dif_dir * s_alb / D
+            + L_tot * (1 / D**2 - 1)
+        )
 
     def drdn_dsurface(
         self,
@@ -161,8 +185,17 @@ class CompositeSurface(Surface):
             L_dir_dif=L_dir_dif,
             L_dif_dir=L_dif_dir,
         )
+        drdn_background = self.drdn_background(
+            rho=rho,
+            L_tot=L_tot,
+            s_alb=s_alb,
+            L_dir_dif=L_dir_dif,
+            L_dif_dir=L_dif_dir,
+            L_dif_dif=L_dif_dif,
+        )
+        derivatives = np.stack([*drdn_target, drdn_background], axis=1)
 
-        return (drdn_target @ self.reflects) * drfl_dsurface
+        return (derivatives @ self.reflects) * drfl_dsurface
 
     def analytical_model(
         self,
@@ -177,8 +210,8 @@ class CompositeSurface(Surface):
     ):
         """Linear model of radiance for the AOE inner loop (Susiluoto, 2025).
 
-        Not a derivative: light trapped between surface and atmosphere is held
-        fixed at rho_dif_dif, and so is the background's own radiance.
+        Light trapped between surface and atmosphere is held fixed at rho_dif_dif.
+        Only the columns of elements that change the background are derivatives.
         """
         if rho_dif_dif is None:
             rho_dif_dif = geom.bg_rfl
@@ -189,6 +222,19 @@ class CompositeSurface(Surface):
         coefficients = [reflectance, np.zeros_like(L_tot), np.zeros_like(L_tot)]
         if self.multipart_transmittance:
             coefficients[1:] = [L_dir_dir, L_dif_dir]
+
+        background = np.zeros_like(L_tot)
+        if len(self.idx_background):
+            rho = self.calc_rho(geom.x_surf_init, geom)
+            background = self.drdn_background(
+                rho=rho._replace(dir_dif=rho_dif_dif, dif_dif=rho_dif_dif),
+                L_tot=L_tot,
+                s_alb=s_alb,
+                L_dir_dif=L_dir_dif,
+                L_dif_dir=L_dif_dir,
+                L_dif_dif=L_dif_dif,
+            )
+        coefficients.append(background)
 
         # The derivatives don't depend on the state, since rho is linear in it
         drfl_dsurface = self.drfl_dsurface(np.array(self.init), geom)

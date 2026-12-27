@@ -152,7 +152,10 @@ def invert_analytical(
 
     # Surface reflectance at the wl resolution of fm.RT
     rho_dif_dif = fm.calc_rho(sub_surface, geom).dif_dif
-    geom.bg_rfl = rho_dif_dif
+    # The background stays that of the superpixel. With elements that change the
+    # background, geom has to keep the original
+    if not len(fm.surface.idx_background):
+        geom.bg_rfl = rho_dif_dif
 
     # Get all the atmosphere quantities
     r, L_tot, L_dir_dir, L_dif_dir, L_dir_dif, L_dif_dif = (
@@ -194,6 +197,19 @@ def invert_analytical(
         L_dif_dir=L_dif_dir,
         L_dif_dif=L_dif_dif,
     )
+    # L_bg holds the superpixel's background, so elements that change the
+    # background enter as a difference from the superpixel's values
+    idx_bg = fm.surface.idx_background
+    if len(idx_bg):
+        L_target = np.delete(H, idx_bg, axis=1) @ np.delete(x_surface, idx_bg)
+        H[:, idx_bg] += fm.dterrain_dsurface(
+            rdn_reflected=L_target + L_bg,
+            rho_dif_dif=rho_dif_dif,
+            drho_dif_dif=fm.surface.drfl_dsurface(x_surface, geom)[:, idx_bg],
+            geom=geom,
+        )
+        L_bg = L_bg - H[:, idx_bg] @ sub_surface[idx_bg]
+
     # Sample just the wavelengths and states of interest
     L = H[winidx, :][:, iv_idx]
 
