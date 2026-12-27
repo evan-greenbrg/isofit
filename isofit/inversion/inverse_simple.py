@@ -268,7 +268,6 @@ def invert_analytical(
         if isinstance(geom.bg_rfl, np.ndarray)
         else rho_dif_dir
     )
-    geom.bg_rfl = rho_dif_dif
 
     # Get all the atmosphere quantities
     r, L_tot, L_dir_dir, L_dif_dir, L_dir_dif, L_dif_dif = (
@@ -304,6 +303,7 @@ def invert_analytical(
         L_tot=L_tot,
         geom=geom,
         s_alb=s_alb,
+        rho_dif_dif=rho_dif_dif,
         L_dir_dir=L_dir_dir,
         L_dir_dif=L_dir_dif,
         L_dif_dir=L_dif_dir,

@@ -289,18 +289,18 @@ class MultiComponentSurface(Surface):
         return np.concatenate((prefix, dlamb, suffix), axis=1)
 
     def drdn_drfl_heterogeneous_bgrfl(
-        self, L_tot, s_alb, rho_dif_dir, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
+        self, L_tot, s_alb, rho_dif_dif, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
     ):
         """Partial derivative of radiance with respect to
         surface reflectance, treating dir-dif and dif-dif as constants."""
-        return L_dir_dir + (L_dif_dir / (1.0 - s_alb * rho_dif_dir))
+        return (L_dir_dir + L_dif_dir) / (1.0 - s_alb * rho_dif_dif)
 
     def drdn_drfl_homogeneous_bgrfl(
-        self, L_tot, s_alb, rho_dif_dir, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
+        self, L_tot, s_alb, rho_dif_dif, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
     ):
         """Partial derivative of radiance with respect to
         surface reflectance (dir_dir=dir_dif=dif_dir=dif_dif)."""
-        return L_tot / ((1.0 - s_alb * rho_dif_dir) ** 2)
+        return L_tot / ((1.0 - s_alb * rho_dif_dif) ** 2)
 
     def calc_Ls(self, x_surface, geom):
         """Emission of surface, as a radiance."""
@@ -327,7 +327,7 @@ class MultiComponentSurface(Surface):
 
     def drdn_dsurface(
         self,
-        rho_dif_dir,
+        rho_dif_dif,
         drfl_dsurface,
         dLs_dsurface,
         s_alb,
@@ -348,7 +348,7 @@ class MultiComponentSurface(Surface):
         drdn_drfl = self.drdn_drfl(
             L_tot,
             s_alb,
-            rho_dif_dir,
+            rho_dif_dif,
             L_dir_dir=L_dir_dir,
             L_dir_dif=L_dir_dif,
             L_dif_dir=L_dif_dir,
@@ -368,6 +368,7 @@ class MultiComponentSurface(Surface):
         self,
         L_tot,
         geom,
+        rho_dif_dif=None,
         s_alb=None,
         L_dir_dir=None,
         L_dir_dif=None,
@@ -379,8 +380,11 @@ class MultiComponentSurface(Surface):
         AOE inner loop (see Susiluoto, 2025).
         """
 
+        if rho_dif_dif is None:
+            rho_dif_dif = geom.bg_rfl
+
         theta = self.evaluate_theta(
-            s_alb, geom, L_tot, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
+            s_alb, rho_dif_dif, L_tot, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
         )
 
         H = np.eye(self.n_wl, self.n_wl)
@@ -391,27 +395,26 @@ class MultiComponentSurface(Surface):
     def evaluate_theta_homogeneous_bgrfl(
         self,
         s_alb,
-        geom,
+        rho_dif_dif,
         L_tot,
         L_dir_dir,
         L_dir_dif,
         L_dif_dir,
         L_dif_dif,
     ):
-        return L_tot + (L_tot * (geom.bg_rfl * s_alb) / (1 - (geom.bg_rfl * s_alb)))
+        return L_tot + (L_tot * (rho_dif_dif * s_alb) / (1 - (rho_dif_dif * s_alb)))
 
     def evaluate_theta_heterogeneous_bgrfl(
         self,
         s_alb,
-        geom,
+        rho_dif_dif,
         L_tot,
         L_dir_dir,
         L_dir_dif,
         L_dif_dir,
         L_dif_dif,
     ):
-
-        return L_dir_dir + L_dif_dir
+        return (L_dir_dir + L_dif_dir) / (1 - (rho_dif_dif * s_alb))
 
     def summarize(self, x_surface, geom):
         """Summary of state vector."""
