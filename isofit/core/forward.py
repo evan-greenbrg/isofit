@@ -333,22 +333,8 @@ class ForwardModel:
         # Unpack state vector - Copy to not change x fm-wide
         x_surface, x_atmosphere, x_instrument = self.unpack(np.copy(x))
 
-        # Call surface reflectance w.r.t. surface, upsample
-        rho_dir_dir, rho_dif_dir = self.calc_rfl(x, geom)
-        rho_dir_dir_hi = self.upsample(self.surface.wl, rho_dir_dir)
-        rho_dif_dir_hi = self.upsample(self.surface.wl, rho_dif_dir)
-
-        # Adjacency effects
-        rho_dir_dif_hi = (
-            self.upsample(self.surface.wl, geom.bg_rfl)
-            if isinstance(geom.bg_rfl, np.ndarray)
-            else rho_dir_dir_hi
-        )
-        rho_dif_dif_hi = (
-            self.upsample(self.surface.wl, geom.bg_rfl)
-            if isinstance(geom.bg_rfl, np.ndarray)
-            else rho_dif_dir_hi
-        )
+        # Reflectance of target and background, upsampled
+        rho = self.calc_rho(x_surface, geom)
 
         # Get atmosphere quantities
         (
@@ -358,17 +344,17 @@ class ForwardModel:
             L_dif_dir,
             L_dir_dif,
             L_dif_dif,
-        ) = self.calc_atmosphere_quantities(x_atmosphere, geom, rho_dif_dif_hi)
+        ) = self.calc_atmosphere_quantities(x_atmosphere, geom, rho.dif_dif)
 
         # Call surface emission, upsample
         Ls_hi = self.upsample(self.surface.wl, self.calc_Ls(x_surface, geom))
 
         rdn = self.calc_rdn(
             x_atmosphere,
-            rho_dir_dir=rho_dir_dir_hi,
-            rho_dif_dir=rho_dif_dir_hi,
-            rho_dir_dif=rho_dir_dif_hi,
-            rho_dif_dif=rho_dif_dif_hi,
+            rho_dir_dir=rho.dir_dir,
+            rho_dif_dir=rho.dif_dir,
+            rho_dir_dif=rho.dir_dif,
+            rho_dif_dif=rho.dif_dif,
             Ls=Ls_hi,
             L_tot=L_tot,
             L_dir_dir=L_dir_dir,
@@ -644,6 +630,17 @@ class ForwardModel:
 
         return self.surface.calc_rfl(x[self.idx_surface], geom)
 
+    def calc_rho(self, x_surface, geom):
+        """Reflectance terms of the target and its background, upsampled to the
+        atmosphere's wavelengths. Terms that share an array are upsampled once."""
+        rho = self.surface.calc_rho(x_surface, geom)
+        upsampled = {
+            key: self.upsample(self.surface.wl, term)
+            for key, term in {id(term): term for term in rho}.items()
+        }
+
+        return type(rho)(*(upsampled[id(term)] for term in rho))
+
     def calc_lamb(self, x, geom):
         """Calculate the Lambertian surface reflectance."""
 
@@ -675,22 +672,8 @@ class ForwardModel:
         # Unpack state vector
         x_surface, x_atmosphere, x_instrument = self.unpack(x)
 
-        # Call surface reflectance w.r.t. surface, upsample
-        rho_dir_dir, rho_dif_dir = self.calc_rfl(x, geom)
-        rho_dir_dir_hi = self.upsample(self.surface.wl, rho_dir_dir)
-        rho_dif_dir_hi = self.upsample(self.surface.wl, rho_dif_dir)
-
-        # Adjacency effects
-        rho_dir_dif_hi = (
-            self.upsample(self.surface.wl, geom.bg_rfl)
-            if isinstance(geom.bg_rfl, np.ndarray)
-            else rho_dir_dir_hi
-        )
-        rho_dif_dif_hi = (
-            self.upsample(self.surface.wl, geom.bg_rfl)
-            if isinstance(geom.bg_rfl, np.ndarray)
-            else rho_dif_dir_hi
-        )
+        # Reflectance of target and background, upsampled
+        rho = self.calc_rho(x_surface, geom)
 
         # Get atmosphere quantities
         (
@@ -700,17 +683,17 @@ class ForwardModel:
             L_dif_dir,
             L_dir_dif,
             L_dif_dif,
-        ) = self.calc_atmosphere_quantities(x_atmosphere, geom, rho_dif_dif_hi)
+        ) = self.calc_atmosphere_quantities(x_atmosphere, geom, rho.dif_dif)
 
         # Call surface emission, upsample
         Ls_hi = self.upsample(self.surface.wl, self.calc_Ls(x_surface, geom))
 
         rdn_hi = self.calc_rdn(
             x_atmosphere,
-            rho_dir_dir=rho_dir_dir_hi,
-            rho_dif_dir=rho_dif_dir_hi,
-            rho_dir_dif=rho_dir_dif_hi,
-            rho_dif_dif=rho_dif_dif_hi,
+            rho_dir_dir=rho.dir_dir,
+            rho_dif_dir=rho.dif_dir,
+            rho_dir_dif=rho.dir_dif,
+            rho_dif_dif=rho.dif_dif,
             Ls=Ls_hi,
             L_tot=L_tot,
             L_dir_dir=L_dir_dir,
@@ -736,7 +719,7 @@ class ForwardModel:
         # To get the derivative w.r.t. Surface
         # ToDo: Move this to ForwardModel as well?
         drdn_dsurface = self.surface.drdn_dsurface(
-            rho_dif_dif=rho_dif_dif_hi,
+            rho=rho,
             drfl_dsurface=drfl_dsurface_hi,
             dLs_dsurface=dLs_dsurface_hi,
             s_alb=r["sphalb"],
@@ -759,10 +742,10 @@ class ForwardModel:
             x_atmosphere,
             x_instrument,
             geom,
-            rho_dir_dir=rho_dir_dir_hi,
-            rho_dif_dir=rho_dif_dir_hi,
-            rho_dir_dif=rho_dir_dif_hi,
-            rho_dif_dif=rho_dif_dif_hi,
+            rho_dir_dir=rho.dir_dir,
+            rho_dif_dir=rho.dif_dir,
+            rho_dir_dif=rho.dir_dif,
+            rho_dif_dif=rho.dif_dif,
             Ls=Ls_hi,
             meas=meas,
         )
@@ -789,22 +772,8 @@ class ForwardModel:
         # Unpack state vector
         x_surface, x_atmosphere, x_instrument = self.unpack(x)
 
-        # Call surface reflectance w.r.t. surface, upsample
-        rho_dir_dir, rho_dif_dir = self.calc_rfl(x, geom)
-        rho_dir_dir_hi = self.upsample(self.surface.wl, rho_dir_dir)
-        rho_dif_dir_hi = self.upsample(self.surface.wl, rho_dif_dir)
-
-        # Adjacency effects
-        rho_dir_dif_hi = (
-            self.upsample(self.surface.wl, geom.bg_rfl)
-            if isinstance(geom.bg_rfl, np.ndarray)
-            else rho_dir_dir_hi
-        )
-        rho_dif_dif_hi = (
-            self.upsample(self.surface.wl, geom.bg_rfl)
-            if isinstance(geom.bg_rfl, np.ndarray)
-            else rho_dif_dir_hi
-        )
+        # Reflectance of target and background, upsampled
+        rho = self.calc_rho(x_surface, geom)
 
         # Get atmosphere quantities
         (
@@ -814,17 +783,17 @@ class ForwardModel:
             L_dif_dir,
             L_dir_dif,
             L_dif_dif,
-        ) = self.calc_atmosphere_quantities(x_atmosphere, geom, rho_dif_dif_hi)
+        ) = self.calc_atmosphere_quantities(x_atmosphere, geom, rho.dif_dif)
 
         # Call surface emission, upsample
         Ls_hi = self.upsample(self.surface.wl, self.calc_Ls(x_surface, geom))
 
         rdn_hi = self.calc_rdn(
             x_atmosphere,
-            rho_dir_dir=rho_dir_dir_hi,
-            rho_dif_dir=rho_dif_dir_hi,
-            rho_dir_dif=rho_dir_dif_hi,
-            rho_dif_dif=rho_dif_dif_hi,
+            rho_dir_dir=rho.dir_dir,
+            rho_dif_dir=rho.dif_dir,
+            rho_dir_dif=rho.dir_dif,
+            rho_dif_dif=rho.dif_dif,
             Ls=Ls_hi,
             L_tot=L_tot,
             L_dir_dir=L_dir_dir,
@@ -840,10 +809,10 @@ class ForwardModel:
             x_atmosphere,
             x_instrument,
             geom=geom,
-            rho_dir_dir=rho_dir_dir_hi,
-            rho_dif_dir=rho_dif_dir_hi,
-            rho_dir_dif=rho_dir_dif_hi,
-            rho_dif_dif=rho_dif_dif_hi,
+            rho_dir_dir=rho.dir_dir,
+            rho_dif_dir=rho.dif_dir,
+            rho_dir_dif=rho.dir_dif,
+            rho_dif_dif=rho.dif_dif,
             Ls=Ls_hi,
             meas=meas,
         )

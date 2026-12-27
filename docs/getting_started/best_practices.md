@@ -102,6 +102,17 @@ Note that the surface model is normalized with the Euclidean norm. In the top-le
 },
 ```
 
+A surface can also be given as a list of components, in any order. `"reflectance"` is required, and `"glint"` adds sun and sky glint over water.
+The categories `multicomponent_surface` and `glint_model_surface` stand for `["reflectance"]` and `["reflectance", "glint"]`.
+Glint needs `multipart_transmittance` to be on in the `atmosphere` section.
+
+```json
+"surface": {
+  "components": ["reflectance", "glint"],
+  "surface_file": "surface.mat"
+},
+```
+
 ## Instrument Models
 
 We recommend instrument models based on a three-channel parametric noise description. These models predict noise-equivalent change in radiance as a function of :math:`L`, the radiance at sensor, with the relation :math:`L_{noisy} = a\sqrt{b+L}+c`. They are stored as five-column ASCII text files with columns representing: wavelength; the a, b, and c coefficients; and the Root Mean Squared approximation error for the coefficient fitting, respectively. An example is provided in the `data/avirisng_noise.txt` file. We also recommend channelized uncertainty files representing the standard deviation of residuals due to forward model or wavelength calibration and response errors. Finally, we recommend a 0-1% uncorrelated radiometric uncertainty term, depending on the confidence in the radiometric calibration of the instrument. Certain extreme cases may require higher values. An example instrument configuration might be:
