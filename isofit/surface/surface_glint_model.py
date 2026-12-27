@@ -29,11 +29,11 @@ from isofit.surface.surface import DefaultState, PriorUpdate
 from isofit.surface.surface_multicomp import MultiComponentSurface
 
 DefaultSkyGlintPrior = DefaultState(
-    bounds=[0.0, 10.0],
+    bounds=[-1.0, 1.0],
     scale=1.0,
-    prior_mean=1 / np.pi,
-    prior_sigma=100.0,
-    init=1 / np.pi,
+    prior_mean=0.0,
+    prior_sigma=0.1,
+    init=0.0,
 )
 
 DefaultSunGlintPrior = DefaultState(
