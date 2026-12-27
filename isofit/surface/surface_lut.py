@@ -231,7 +231,7 @@ class LUTSurface(Surface):
 
     def drdn_dsurface(
         self,
-        rho_dif_dir,
+        rho,
         drfl_dsurface,
         dLs_dsurface,
         s_alb,
@@ -251,7 +251,7 @@ class LUTSurface(Surface):
         drdn_drfl = self.drdn_drfl(
             L_tot,
             s_alb,
-            rho_dif_dir,
+            rho.dif_dir,
             L_dir_dir=L_dir_dir,
             L_dir_dif=L_dir_dif,
             L_dif_dir=L_dif_dir,
@@ -274,6 +274,7 @@ class LUTSurface(Surface):
         self,
         L_tot,
         geom,
+        rho_dif_dif=None,
         s_alb=None,
         L_dir_dir=None,
         L_dir_dif=None,

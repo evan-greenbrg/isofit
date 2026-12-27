@@ -151,14 +151,7 @@ def invert_analytical(
     sub_surface, sub_atmosphere, sub_instrument = fm.unpack(sub_state)
 
     # Surface reflectance at the wl resolution of fm.RT
-    rho_dir_dir, rho_dif_dir = fm.calc_rfl(sub_state, geom)
-    rho_dif_dir = fm.upsample(fm.surface.wl, rho_dif_dir)
-
-    rho_dif_dif = (
-        fm.upsample(fm.surface.wl, geom.bg_rfl)
-        if isinstance(geom.bg_rfl, np.ndarray)
-        else rho_dif_dir
-    )
+    rho_dif_dif = fm.calc_rho(sub_surface, geom).dif_dif
     geom.bg_rfl = rho_dif_dif
 
     # Get all the atmosphere quantities
@@ -194,6 +187,7 @@ def invert_analytical(
     H = fm.surface.analytical_model(
         L_tot=L_tot,
         geom=geom,
+        rho_dif_dif=rho_dif_dif,
         s_alb=s_alb,
         L_dir_dir=L_dir_dir,
         L_dir_dif=L_dir_dif,

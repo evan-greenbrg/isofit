@@ -156,13 +156,7 @@ def invert_algebraic(
         rfl_est: estimate of the surface reflectance based on the given surface model and specified atmospheric state
         coeffs: atmospheric parameters used for the inversion, returned for convenience
     """
-    _, rho_init = fm.surface.calc_rfl(x_surface, geom)
-
-    rho_dif_dif = (
-        fm.upsample(fm.surface.wl, geom.bg_rfl)
-        if isinstance(geom.bg_rfl, np.ndarray)
-        else fm.upsample(fm.surface.wl, rho_init)
-    )
+    rho_dif_dif = fm.calc_rho(x_surface, geom).dif_dif
 
     # Get all radiance terms
     (

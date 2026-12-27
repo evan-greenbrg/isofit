@@ -21,9 +21,13 @@ from __future__ import annotations
 
 import numpy as np
 from scipy.linalg import block_diag, norm
-from scipy.ndimage import gaussian_filter1d
 
 from isofit.core.common import svd_inv_sqrt
+from isofit.surface.distance import (
+    euclidean_distance,
+    spectral_angle_distance,
+    spectral_gradient_angle,
+)
 from isofit.surface.surface import Surface
 
 
@@ -94,9 +98,6 @@ class MultiComponentSurface(Surface):
         self.idx_lamb = np.arange(self.n_wl)
         self.n_state = len(self.statevec_names)
 
-        # Surface specific attributes. Can override in inheriting classes
-        self.full_glint = False
-
         # Cache some important computations
         self.Covs, self.Cinvs, self.mus = [], [], []
         self.Sa_inv_normalized, self.Sa_inv_sqrt_normalized = [], []
@@ -155,11 +156,13 @@ class MultiComponentSurface(Surface):
 
         # Only support euclidean distance comparrison for now
         if self.selection_metric == "SGA":
-            mds = self.spectral_gradient_angle(lamb_ref, np.array(self.mus))
+            mds = spectral_gradient_angle(
+                lamb_ref, np.array(self.mus), self.wl[self.idx_ref]
+            )
         elif self.selection_metric == "SpecAngle":
-            mds = self.spectral_angle_distance(lamb_ref, np.array(self.mus))
+            mds = spectral_angle_distance(lamb_ref, np.array(self.mus))
         elif self.selection_metric == "Euclidean":
-            mds = self.euclidean_distance(
+            mds = euclidean_distance(
                 lamb_ref,
                 np.array(self.mus),
             )
@@ -327,7 +330,7 @@ class MultiComponentSurface(Surface):
 
     def drdn_dsurface(
         self,
-        rho_dif_dir,
+        rho,
         drfl_dsurface,
         dLs_dsurface,
         s_alb,
@@ -348,7 +351,7 @@ class MultiComponentSurface(Surface):
         drdn_drfl = self.drdn_drfl(
             L_tot,
             s_alb,
-            rho_dif_dir,
+            rho.dif_dir,
             L_dir_dir=L_dir_dir,
             L_dir_dif=L_dir_dif,
             L_dif_dir=L_dif_dir,
@@ -368,6 +371,7 @@ class MultiComponentSurface(Surface):
         self,
         L_tot,
         geom,
+        rho_dif_dif=None,
         s_alb=None,
         L_dir_dir=None,
         L_dir_dif=None,
@@ -379,8 +383,11 @@ class MultiComponentSurface(Surface):
         AOE inner loop (see Susiluoto, 2025).
         """
 
+        if rho_dif_dif is None:
+            rho_dif_dif = geom.bg_rfl
+
         theta = self.evaluate_theta(
-            s_alb, geom, L_tot, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
+            s_alb, rho_dif_dif, L_tot, L_dir_dir, L_dir_dif, L_dif_dir, L_dif_dif
         )
 
         H = np.eye(self.n_wl, self.n_wl)
@@ -391,19 +398,19 @@ class MultiComponentSurface(Surface):
     def evaluate_theta_homogeneous_bgrfl(
         self,
         s_alb,
-        geom,
+        rho_dif_dif,
         L_tot,
         L_dir_dir,
         L_dir_dif,
         L_dif_dir,
         L_dif_dif,
     ):
-        return L_tot + (L_tot * (geom.bg_rfl * s_alb) / (1 - (geom.bg_rfl * s_alb)))
+        return L_tot + (L_tot * (rho_dif_dif * s_alb) / (1 - (rho_dif_dif * s_alb)))
 
     def evaluate_theta_heterogeneous_bgrfl(
         self,
         s_alb,
-        geom,
+        rho_dif_dif,
         L_tot,
         L_dir_dir,
         L_dir_dif,
@@ -420,26 +427,3 @@ class MultiComponentSurface(Surface):
             return ""
 
         return "Component: %i" % self.component(x_surface, geom)
-
-    @staticmethod
-    def euclidean_distance(lamb_ref, mus):
-        return np.sum(np.power(lamb_ref[np.newaxis, :] - mus, 2), axis=1)
-
-    @staticmethod
-    def spectral_angle_distance(lamb_ref, mus):
-        cos_theta = np.einsum("k,ik->i", lamb_ref, mus) / (
-            np.linalg.norm(lamb_ref) * np.linalg.norm(mus, axis=1)
-        )
-
-        return np.arccos(np.clip(cos_theta, -1.0, 1.0))
-
-    def spectral_gradient_angle(self, lamb_ref, mus):
-        def gradient(wl, val, sigma=2):
-            val = gaussian_filter1d(val, sigma=sigma)
-            return np.gradient(val, wl)
-
-        grads = np.array([gradient(self.wl[self.idx_ref], mu) for mu in mus])
-
-        return self.spectral_angle_distance(
-            gradient(self.wl[self.idx_ref], lamb_ref), grads
-        )

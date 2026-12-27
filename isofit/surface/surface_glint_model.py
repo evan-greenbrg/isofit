@@ -19,36 +19,31 @@
 #
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 from scipy.linalg import block_diag
 
 from isofit.core.common import eps, resample_spectrum, svd_inv_sqrt
 from isofit.data import env
-from isofit.surface.surface import DefaultState, PriorUpdate
+from isofit.surface.components.glint import DefaultSkyGlintPrior, DefaultSunGlintPrior
+from isofit.surface.surface import PriorUpdate
 from isofit.surface.surface_multicomp import MultiComponentSurface
-
-DefaultSkyGlintPrior = DefaultState(
-    bounds=[-1.0, 1.0],
-    scale=1.0,
-    prior_mean=0.0,
-    prior_sigma=0.1,
-    init=0.0,
-)
-
-DefaultSunGlintPrior = DefaultState(
-    bounds=[0.0, 10.0],
-    scale=1.0,
-    prior_mean=0.02,
-    prior_sigma=100.0,
-    init=4.0,
-)
 
 
 class GlintModelSurface(MultiComponentSurface):
     """A model of the surface based on a collection of multivariate
-    Gaussians, extended with two surface glint terms (sun + sky glint)."""
+    Gaussians, extended with two surface glint terms (sun + sky glint).
+
+    Deprecated: configs now get a CompositeSurface with a glint component. Kept as
+    the reference that the component is tested against."""
 
     def __init__(self, full_config: Config):
+        warnings.warn(
+            "GlintModelSurface is deprecated, use CompositeSurface",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         super().__init__(full_config)
 
         config = full_config.forward_model.surface
@@ -318,7 +313,7 @@ class GlintModelSurface(MultiComponentSurface):
 
     def drdn_dsurface(
         self,
-        rho_dif_dir,
+        rho,
         drfl_dsurface,
         dLs_dsurface,
         s_alb,
@@ -338,7 +333,7 @@ class GlintModelSurface(MultiComponentSurface):
         drdn_drfl = self.drdn_drfl(
             L_tot,
             s_alb,
-            rho_dif_dir,
+            rho.dif_dir,
             L_dir_dir=L_dir_dir,
             L_dir_dif=L_dir_dif,
             L_dif_dir=L_dif_dir,
@@ -353,7 +348,7 @@ class GlintModelSurface(MultiComponentSurface):
             L_tot=L_tot,
             drdn_dgdd=(L_dir_dir + L_dir_dif),
             s_alb=s_alb,
-            rho_dif_dir=rho_dif_dir,
+            rho_dif_dir=rho.dif_dir,
         )
 
         # Store the glint derivatives as last two rows in drdn_drfl
@@ -373,6 +368,7 @@ class GlintModelSurface(MultiComponentSurface):
         self,
         L_tot,
         geom,
+        rho_dif_dif=None,
         s_alb=None,
         L_dir_dir=None,
         L_dir_dif=None,
@@ -395,6 +391,7 @@ class GlintModelSurface(MultiComponentSurface):
         H = super().analytical_model(
             L_tot,
             geom,
+            rho_dif_dif,
             s_alb,
             L_dir_dir,
             L_dir_dif,
