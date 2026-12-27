@@ -217,12 +217,13 @@ def background_reflectance(
 @click.argument("atm_path")
 @click.argument("bgrfl_path")
 @click.argument("subs_state_path")
-@click.argument("mean_altitude_km")
-@click.argument("mean_elevation_km")
+@click.argument("mean_altitude_km", type=float)
+@click.argument("mean_elevation_km", type=float)
 @click.option("--pixel_size", type=float)
 @click.option(
     "--atm_sigma",
     "-as",
+    "smoothing_sigma",
     type=float,
     multiple=True,
     default=[2],
