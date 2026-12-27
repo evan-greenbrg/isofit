@@ -620,6 +620,27 @@ class ForwardModel:
         """Terrain scattering is ignored in the case dir_dir=dir_dif=dif_dir=dif_dif."""
         return 1.0
 
+    def dterrain_dsurface(
+        self,
+        rdn_reflected,
+        rho_dif_dif,
+        drho_dif_dif,
+        geom,
+        skyview_factor_bg=1.0,
+        cos_slope=1.0,
+        cos_slope_bg=1.0,
+    ):
+        """Derivative of the reflected radiance through terrain re-reflection, for
+        state elements that change the background by drho_dif_dif."""
+        v_t = (1 + cos_slope) / 2 - geom.skyview_factor
+        v_t_avg = (1 + cos_slope_bg) / 2 - skyview_factor_bg
+        t = self.terrain_rereflection(
+            rho_dif_dif, geom, skyview_factor_bg, cos_slope, cos_slope_bg
+        )
+        dt = v_t / (1 - rho_dif_dif * v_t_avg) ** 2
+
+        return (rdn_reflected * dt / t)[:, None] * drho_dif_dif
+
     def calc_Ls(self, x, geom):
         """Calculate the surface emission."""
 
@@ -730,6 +751,19 @@ class ForwardModel:
             L_dif_dir=L_dif_dir,
             L_dif_dif=L_dif_dif,
         )
+
+        # Only elements that change the background change the light from nearby terrain
+        idx_bg = self.surface.idx_background
+        if len(idx_bg):
+            L_up = Ls_hi * self.atmosphere.get_upward_transm(r=r, geom=geom)
+            drdn_dsurface[:, idx_bg] += self.dterrain_dsurface(
+                rdn_reflected=rdn_hi
+                - self.atmosphere.get_L_atm(x_atmosphere, geom)
+                - L_up,
+                rho_dif_dif=rho.dif_dif,
+                drho_dif_dif=drfl_dsurface_hi[:, idx_bg],
+                geom=geom,
+            )
 
         # To get derivatives w.r.t. instrument, downsample to instrument wavelengths
         dmeas_dsurface = self.instrument.sample(

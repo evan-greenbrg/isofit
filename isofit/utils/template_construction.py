@@ -36,6 +36,7 @@ from isofit.core.instrument import (
 from isofit.core.multistate import SurfaceMapping
 from isofit.data import env
 from isofit.luts.reader import inspect_lut_dimensions
+from isofit.surface.surface_composite import CATEGORIES
 from isofit.utils.surface_model import surface_model
 
 
@@ -748,6 +749,7 @@ def build_config(
     max_slope: float = 20.0,
     pixel_heuristic_priors: list[str] = [],
     use_background_rfl: bool = False,
+    adjacency: bool = False,
     elevation_km: float = 0.0,
     libradtran_band_model: str = None,
 ) -> None:
@@ -783,6 +785,8 @@ def build_config(
         terrain_style:                        style of terrain to use in the forward model - options are 'flat', 'dem', 'solved'
         max_slope:                            maximum terrain slope, used to inform minimum cos_i if terrain_style is not flat
         use_background_rfl:                   flag to determine which surface derivatives to use in OE
+        adjacency:                            if true, retrieve a factor on the background reflectance. Ignored in the
+                                              presolve, which runs before a background exists
         elevation_km:                         determined mean elevation in km for image used for AOT priors
         libradtran_band_model:                overrides the default band model in libradtran config
     """
@@ -891,6 +895,7 @@ def build_config(
                 terrain_style=terrain_style,
                 max_slope=max_slope,
                 use_background_rfl=use_background_rfl,
+                adjacency=adjacency and not presolve,
             ),
         },
         "implementation": make_implementation_config(
@@ -1947,6 +1952,7 @@ def make_surface_config(
     max_slope: float = 20.0,
     surface_refractive_index_path: str = None,
     use_background_rfl=False,
+    adjacency: bool = False,
     **kwargs,
 ):
     # Initialize config dict
@@ -1990,6 +1996,11 @@ def make_surface_config(
                 "max_slope": max_slope,
                 "use_background_rfl": use_background_rfl,
             }
+            if adjacency:
+                surface_config_dict["Surfaces"][surface_category]["components"] = [
+                    *CATEGORIES[surface_category],
+                    "adjacency",
+                ]
 
     # Single surface run
     else:
@@ -1998,6 +2009,11 @@ def make_surface_config(
         surface_config_dict["terrain_style"] = terrain_style
         surface_config_dict["max_slope"] = max_slope
         surface_config_dict["use_background_rfl"] = use_background_rfl
+        if adjacency:
+            surface_config_dict["components"] = [
+                *CATEGORIES[surface_category],
+                "adjacency",
+            ]
 
     # Accumulate statevector
     for category, path in surface_working_paths.items():
