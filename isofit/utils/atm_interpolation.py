@@ -32,6 +32,12 @@ from isofit import ray
 from isofit.core.common import envi_header
 from isofit.core.fileio import write_bil_chunk
 
+# Superpixels a class needs for its own plane fit, and for its own median
+MIN_CLASS_PLANE = 30
+MIN_CLASS_MEDIAN = 3
+
+LOC_SCALING = np.array([1e6, 1e6, 0.01])
+
 
 @ray.remote(num_cpus=1)
 def _run_chunk(
@@ -122,7 +128,7 @@ def _run_chunk(
         segmentation_img = None
 
     # Load Tree
-    loc_scaling = np.array([1e6, 1e6, 0.01])
+    loc_scaling = LOC_SCALING
     scaled_ref_loc = reference_locations * loc_scaling
     tree = KDTree(scaled_ref_loc)
     # Assume (heuristically) that, for distance purposes, 1 m vertically is
@@ -220,6 +226,73 @@ def _run_chunk(
         )
 
 
+def _smooth_by_class(
+    band: np.ndarray,
+    labels: np.ndarray,
+    classes: np.ndarray,
+    locations: np.ndarray,
+    reference_locations: np.ndarray,
+    reference_values: np.ndarray,
+    nneighbors: int,
+    sigma: float,
+    nodata_value: float = -9999.0,
+) -> np.ndarray:
+    """
+    Interpolate and smooth one band within each surface class. Very small classes
+    keep the values of band, the interpolation over all classes.
+    """
+    valid = (labels > 0) & (band != nodata_value)
+    output = np.full(band.shape, nodata_value)
+    size = np.bincount(labels.ravel(), minlength=len(reference_values))
+
+    for c in np.unique(classes[valid]):
+        in_class = valid & (classes == c)
+
+        # Superpixels that lie entirely within the class and have a solution
+        count = np.bincount(labels[classes == c], minlength=len(size))
+        members = np.flatnonzero((count == size) & (size > 0))
+        members = members[(members > 0) & (reference_values[members] > -5)]
+        values = reference_values[members]
+
+        interpolated = np.where(in_class, band, 0.0)
+        if len(members) >= MIN_CLASS_PLANE:
+            tree = KDTree(reference_locations[members] * LOC_SCALING)
+            pixels = np.flatnonzero(in_class)
+            pixels = pixels[np.argsort(labels.flat[pixels], kind="stable")]
+            starts = np.flatnonzero(np.diff(labels.flat[pixels])) + 1
+
+            for segment in np.split(pixels, starts):
+                loc = locations.reshape(-1, locations.shape[-1])[segment]
+                center = loc.mean(axis=0)
+                _, nn = tree.query(center * LOC_SCALING, min(nneighbors, len(members)))
+
+                # Only use lat/lon here, ignore Z
+                xy = reference_locations[members[nn], :2] - center[:2]
+                X = np.column_stack((np.ones(len(xy)), xy))
+                fit = np.linalg.lstsq(X, values[nn], rcond=None)[0]
+                interpolated.flat[segment] = (
+                    fit[0] + (loc[:, :2] - center[:2]) @ fit[1:]
+                )
+
+            # The plane may overshoot where it extends past the superpixels
+            interpolated[in_class] = np.clip(
+                interpolated[in_class], values.min(), values.max()
+            )
+        elif len(members) >= MIN_CLASS_MEDIAN:
+            interpolated[in_class] = np.median(values)
+        else:
+            logging.warning(
+                f"Surface class {c} has {len(members)} whole superpixels, "
+                "interpolating its atmosphere from all classes"
+            )
+
+        weight = gaussian_filter(in_class.astype(float), sigma)
+        smoothed = gaussian_filter(interpolated, sigma)
+        output[in_class] = smoothed[in_class] / weight[in_class]
+
+    return output
+
+
 def atm_interpolation(
     reference_state_file: str,
     reference_locations_file: str,
@@ -233,6 +306,8 @@ def atm_interpolation(
     logfile: str = None,
     n_cores: int = -1,
     gaussian_smoothing_sigma: list = None,
+    input_class_file: str = None,
+    class_band_names: list = None,
 ) -> None:
     """
     Perform an empirical line interpolation and gaussian smoothing to atmospheric parameters.
@@ -249,6 +324,8 @@ def atm_interpolation(
         logfile:                  logging file
         n_cores:                  number of cores to run on
         gaussian_smoothing_sigma: sigma value to apply to gaussian smoothing of atmospheric parameters
+        input_class_file:         per-pixel surface class; if given, class_band_names are smoothed within each class
+        class_band_names:         names of the atmospheric state parameters to smooth by class
     Returns:
         None
     """
@@ -278,6 +355,16 @@ def atm_interpolation(
         atm_band_names = reference_state_img.metadata.get("band names")
         if not atm_band_names:
             raise ValueError("No band names provided in function call or input file")
+
+    class_bands = {}
+    if input_class_file:
+        state_names = reference_state_img.metadata["band names"]
+        atm_bands = [i for i, name in enumerate(state_names) if name in atm_band_names]
+        class_bands = {
+            n: i
+            for n, i in enumerate(atm_bands)
+            if state_names[i] in (class_band_names or [])
+        }
 
     n_input_lines = int(input_locations_img.metadata["lines"])
     n_input_samples = int(input_locations_img.metadata["samples"])
@@ -357,8 +444,34 @@ def atm_interpolation(
             gaussian_smoothing_sigma[0] for n in range(atm_img.shape[-1])
         ]
 
+    if class_bands:
+        if len(nneighbors) == 1:
+            nneighbors = [nneighbors[0] for n in range(atm_img.shape[-1])]
+
+        def load(file):
+            img = envi.open(envi_header(file), file)
+            return np.array(img.open_memmap(interleave="bip"))
+
+        labels = load(segmentation_file)[..., 0].astype(int)
+        classes = load(input_class_file)[..., 0].astype(int)
+        locations = load(input_locations_file).astype(float)
+        reference_locations = load(reference_locations_file)[:, 0].astype(float)
+        reference_state = load(reference_state_file)[:, 0].astype(float)
+
     for n in range(atm_img.shape[-1]):
-        if gaussian_smoothing_sigma[n] > 0:
+        if n in class_bands:
+            atm_img[..., n] = _smooth_by_class(
+                atm_img[..., n],
+                labels,
+                classes,
+                locations,
+                reference_locations,
+                reference_state[:, class_bands[n]],
+                nneighbors[n],
+                gaussian_smoothing_sigma[n],
+                nodata_value,
+            )
+        elif gaussian_smoothing_sigma[n] > 0:
             null = atm_img[..., n] == -9999
             V = atm_img[..., n]
             V[null] = 0
