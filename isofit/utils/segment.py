@@ -29,6 +29,9 @@ from spectral.io import envi
 from isofit import ray
 from isofit.core.common import envi_header
 
+# Smaller pieces of a split superpixel stay with its largest piece
+MIN_CLASS_PIECE = 5
+
 
 @ray.remote(num_cpus=1)
 def segment_chunk(
@@ -145,6 +148,27 @@ def segment_chunk(
     return lstart, lend, labels
 
 
+def split_by_class(labels: np.ndarray, classes: np.ndarray) -> np.ndarray:
+    """Split superpixels that hold several surface classes. Label 0 is no data."""
+    _, inverse = np.unique(classes, return_inverse=True)
+    n_classes = inverse.max() + 1
+    counts = np.bincount(
+        labels.ravel() * n_classes + inverse.ravel(),
+        minlength=(labels.max() + 1) * n_classes,
+    ).reshape(-1, n_classes)
+
+    piece = inverse.reshape(labels.shape)
+    small = counts[labels, piece] < MIN_CLASS_PIECE
+    piece = np.where(small, counts.argmax(axis=1)[labels], piece)
+
+    split = np.zeros_like(labels)
+    valid = labels > 0
+    keys = labels[valid] * n_classes + piece[valid]
+    split[valid] = np.unique(keys, return_inverse=True)[1] + 1
+
+    return split
+
+
 def segment(
     spectra: tuple,
     nodata_value: float,
@@ -158,6 +182,7 @@ def segment(
     ray_ip_head=None,
     logfile=None,
     loglevel="INFO",
+    class_file=None,
 ):
     """
     Segment an image using SLIC on a PCA.
@@ -175,6 +200,7 @@ def segment(
         ray_ip_head: ray ip head to reference (for multinode use)
         logfile: logging file to output to
         loglevel: logging level to use
+        class_file: per-pixel surface class; if given, superpixels are split by class
 
     """
 
@@ -252,6 +278,11 @@ def segment(
                 next_label += 1
             all_labels[lstart:lend, ...] = ordered_chunk_labels
     del rreturn
+
+    if class_file:
+        class_img = envi.open(envi_header(class_file), class_file)
+        classes = np.array(class_img.open_memmap(interleave="bip")[..., 0])
+        all_labels = split_by_class(all_labels, classes)
 
     # Final file I/O
     logging.debug("Writing output")
