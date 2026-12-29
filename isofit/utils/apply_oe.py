@@ -30,7 +30,7 @@ from isofit.utils import (
     reducers,
     segment,
 )
-from isofit.utils.adjacency import background_reflectance
+from isofit.utils.adjacency import DEFAULT_KERNEL, KERNELS, background_reflectance
 from isofit.utils.skyview import skyview
 
 EPS = 1e-6
@@ -118,6 +118,9 @@ def apply_oe(
     datestr=None,
     libradtran_band_model=None,
     min_class_size=100,
+    adjacency_kernel=DEFAULT_KERNEL,
+    adjacency_aot=0.1,
+    adjacency_scale=None,
 ):
     """
     Applies OE over a flightline using an atmospheric radiative transfer engine. This executes
@@ -291,6 +294,16 @@ def apply_oe(
         Only used with classify_multisurface. Connected patches of one surface class with
         fewer pixels than this are absorbed by the surrounding class. Lower it to keep
         small features, such as lakes in coarse imagery.
+    adjacency_kernel: str, default="6s_aerosol"
+        Only used with use_background_rfl. How the surroundings are weighted: "square"
+        (uniform window), "exponential", "6s_aerosol", "6s_rayleigh", or "6s", which
+        mixes these two by wavelength.
+    adjacency_aot: float, default=0.1
+        Aerosol optical depth at 550 nm that the "6s" adjacency kernel assumes.
+    adjacency_scale: float, default=None
+        Distance [km] within which 63% of the signal comes from, for the "exponential"
+        adjacency kernel. By default the adjacency range that "square" uses, which is
+        1 km for satellites.
 
     References
     ----------
@@ -345,6 +358,11 @@ def apply_oe(
             raise ValueError(
                 "If num_neighbors has multiple elements, only --analytical_line is valid"
             )
+
+    if adjacency_kernel not in KERNELS:
+        raise ValueError(
+            f"Unknown adjacency kernel {adjacency_kernel}, use one of {KERNELS}"
+        )
 
     if background_rfl_file and not use_background_rfl:
         raise ValueError(
@@ -946,6 +964,9 @@ def apply_oe(
                     logging_level=logging_level,
                     log_file=log_file,
                     n_cores=n_cores,
+                    adjacency_kernel=adjacency_kernel,
+                    adjacency_aot=adjacency_aot,
+                    adjacency_scale=adjacency_scale,
                 )
                 remove_bgrfl_file = True
 
@@ -1109,6 +1130,11 @@ def apply_oe(
 )
 @click.option("--libradtran_band_model", default=None)
 @click.option("--min_class_size", default=100, type=click.IntRange(min=1))
+@click.option("--adjacency_kernel", default=DEFAULT_KERNEL, type=click.Choice(KERNELS))
+@click.option("--adjacency_aot", default=0.1, type=click.FloatRange(min=0))
+@click.option(
+    "--adjacency_scale", default=None, type=click.FloatRange(min=0, min_open=True)
+)
 @click.option("--profile")
 def cli(debug_args, profile, **kwargs):
     if debug_args:
