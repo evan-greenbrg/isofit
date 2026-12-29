@@ -693,6 +693,7 @@ def apply_oe(
                 n_cores=n_cores,
                 loglevel=logging_level,
                 logfile=log_file,
+                class_file=paths.surface_class_working_path,
             )
 
         # Extract input data per segment
