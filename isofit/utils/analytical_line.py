@@ -148,6 +148,7 @@ def analytical_line(
     ) = construct_full_state(config)
 
     # Perform the atmospheric interpolation
+    atm_band_names = [full_statevector[i] for i in full_idx_atmosphere]
     if os.path.isfile(atm_file) is False:
         atm_interpolation(
             reference_state_file=subs_state_file,
@@ -155,10 +156,14 @@ def analytical_line(
             input_locations_file=loc_file,
             segmentation_file=lbl_file,
             output_atm_file=atm_file,
-            atm_band_names=[full_statevector[i] for i in full_idx_atmosphere],
+            atm_band_names=atm_band_names,
             nneighbors=n_atm_neighbors,
             gaussian_smoothing_sigma=smoothing_sigma,
             n_cores=n_cores,
+            input_class_file=config.forward_model.surface.base_surface_class_file,
+            class_band_names=[
+                name for name in atm_band_names if name.startswith(("AOT", "AERFRAC"))
+            ],
         )
 
     # Get string representation of bad band list
