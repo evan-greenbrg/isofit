@@ -186,8 +186,12 @@ class GlintModelSurface(MultiComponentSurface):
         blue_band_1 = np.argmin(np.abs(450 - self.wl))
         blue_band_2 = np.argmin(np.abs(500 - self.wl))
 
-        glint_band_1 = np.argmin(np.abs(1000 - self.wl))
-        glint_band_2 = np.argmin(np.abs(1020 - self.wl))
+        if self.wl.max <= 1020:
+            glint_band_1 = np.argmin(np.abs(1000 - self.wl))
+            glint_band_2 = np.argmin(np.abs(1020 - self.wl))
+        else:
+            glint_band_1 = np.argmin(np.abs(2100 - self.wl))
+            glint_band_2 = np.argmin(np.abs(2300 - self.wl))
 
         glint_est = np.min(
             [
